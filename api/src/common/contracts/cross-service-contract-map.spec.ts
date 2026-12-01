@@ -6,6 +6,22 @@ import {
 } from './cross-service-contract-map';
 
 describe('Cross-Service Contract Map (#368)', () => {
+  const validBondPayload = {
+    bondId: 101,
+    projectId: 'a'.repeat(64),
+    issuer: 'GBJ7V4JHYC52O2ZNDH6WGB7E6R3YGY6YAM7G7R2EQ6V32J4K47U65C5G',
+    faceValue: '1000000000',
+    maturityTimestamp: 1767225600,
+  };
+
+  const validBondEvent = () => ({
+    eventName: 'bond.issued',
+    schemaVersion: '1.0.0',
+    producer: 'contract:BondIssuer' as const,
+    timestamp: '2026-01-01T00:00:00.000Z',
+    payload: { ...validBondPayload },
+  });
+
   it('registers all required domain events with producers, consumers, and failure policies', () => {
     const requiredEvents = [
       'bond.issued',
@@ -30,20 +46,13 @@ describe('Cross-Service Contract Map (#368)', () => {
   });
 
   it('validates a conformant bond.issued domain event', () => {
-    const event = {
-      eventName: 'bond.issued',
-      schemaVersion: '1.0.0',
-      producer: 'contract:BondIssuer' as const,
-      timestamp: '2026-01-01T00:00:00.000Z',
-      payload: {
-        bondId: 101,
-        projectId: 'a'.repeat(64),
-        issuer: 'GBJ7V4JHYC52O2ZNDH6WGB7E6R3YGY6YAM7G7R2EQ6V32J4K47U65C5G',
-        faceValue: '1000000000',
-        maturityTimestamp: 1767225600,
-      },
-    };
+    const result = validateCrossServiceEvent(validBondEvent());
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
+  });
 
+  it('accepts a minor/patch version bump within the same major version (backward compatible)', () => {
+    const event = { ...validBondEvent(), schemaVersion: '1.4.2' };
     const result = validateCrossServiceEvent(event);
     expect(result.valid).toBe(true);
     expect(result.errors).toHaveLength(0);
@@ -51,10 +60,7 @@ describe('Cross-Service Contract Map (#368)', () => {
 
   it('rejects events missing required fields', () => {
     const event = {
-      eventName: 'bond.issued',
-      schemaVersion: '1.0.0',
-      producer: 'contract:BondIssuer' as const,
-      timestamp: '2026-01-01T00:00:00.000Z',
+      ...validBondEvent(),
       payload: { bondId: 101 },
     };
 
@@ -63,24 +69,31 @@ describe('Cross-Service Contract Map (#368)', () => {
     expect(result.errors.some((e) => e.includes('Missing required field'))).toBe(true);
   });
 
-  it('rejects events with incompatible major schema versions', () => {
+  it('detects schema drift: an unexpected extra payload field is reported', () => {
     const event = {
-      eventName: 'bond.issued',
-      schemaVersion: '2.0.0',
-      producer: 'contract:BondIssuer' as const,
-      timestamp: '2026-01-01T00:00:00.000Z',
-      payload: {
-        bondId: 101,
-        projectId: 'a'.repeat(64),
-        issuer: 'GBJ7V4JHYC52O2ZNDH6WGB7E6R3YGY6YAM7G7R2EQ6V32J4K47U65C5G',
-        faceValue: '1000000000',
-        maturityTimestamp: 1767225600,
-      },
+      ...validBondEvent(),
+      payload: { ...validBondPayload, unexpectedField: 'drift' },
     };
 
     const result = validateCrossServiceEvent(event);
     expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.includes('Unexpected field'))).toBe(true);
+  });
+
+  it('rejects events with incompatible major schema versions', () => {
+    const event = { ...validBondEvent(), schemaVersion: '2.0.0' };
+
+    const result = validateCrossServiceEvent(event);
+    expect(result.valid).toBe(false);
     expect(result.errors.some((e) => e.includes('Incompatible schema version'))).toBe(true);
+  });
+
+  it('rejects events with malformed schema versions', () => {
+    const event = { ...validBondEvent(), schemaVersion: 'v1' };
+
+    const result = validateCrossServiceEvent(event);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.includes('Invalid schema version'))).toBe(true);
   });
 
   it('rejects events with invalid producer identity', () => {
@@ -95,6 +108,22 @@ describe('Cross-Service Contract Map (#368)', () => {
     const result = validateCrossServiceEvent(event);
     expect(result.valid).toBe(false);
     expect(result.errors.some((e) => e.includes('Producer mismatch'))).toBe(true);
+  });
+
+  it('rejects events with an unregistered event name', () => {
+    const event = { ...validBondEvent(), eventName: 'bond.unknown' };
+
+    const result = validateCrossServiceEvent(event);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.includes('Unknown event'))).toBe(true);
+  });
+
+  it('rejects events with a malformed timestamp', () => {
+    const event = { ...validBondEvent(), timestamp: 'not-a-date' };
+
+    const result = validateCrossServiceEvent(event);
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.includes('Invalid timestamp'))).toBe(true);
   });
 
   it('supports producer and consumer topological lookups', () => {

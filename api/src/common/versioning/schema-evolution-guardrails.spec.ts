@@ -79,4 +79,27 @@ describe('Schema Evolution Guardrails (#354)', () => {
     expect(compat.backwardCompatible).toBe(true);
     expect(compat.forwardCompatible).toBe(true);
   });
+
+  it('rejects a record that fails authorization-level schema validation', () => {
+    const invalid = { ...validV2, status: undefined };
+    expect(() =>
+      SchemaEvolutionGuardrails.processIngress(invalid, BOND_ENTITY_SCHEMA),
+    ).toThrow(SchemaEvolutionError);
+  });
+
+  it('is idempotent when the same legacy record is processed twice (retry path)', () => {
+    const legacy = {
+      id: 'bond-legacy-003',
+      symbol: 'VBD-RETRY',
+      faceValue: '2000000',
+      legacyCouponRate: 400,
+      projectId: 'PROJ-RETRY-7',
+      status: 'Active',
+    };
+
+    const first = SchemaEvolutionGuardrails.processIngress(legacy, BOND_ENTITY_SCHEMA);
+    const second = SchemaEvolutionGuardrails.processIngress(legacy, BOND_ENTITY_SCHEMA);
+    expect(second.processedData).toEqual(first.processedData);
+    expect(second.processedData.interestRate).toBe(4);
+  });
 });

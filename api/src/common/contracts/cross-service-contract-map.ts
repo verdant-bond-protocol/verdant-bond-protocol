@@ -311,3 +311,66 @@ export function getContractsByConsumer(consumer: ServiceEntity): ServiceContract
     c.consumers.some((sub) => sub.consumer === consumer),
   );
 }
+
+
+/**
+ * Schema drift detection: compares a producer-emitted payload shape against the
+ * authoritative contract. Detects missing required fields, unexpected extra fields,
+ * and type mismatches. Read-only; never mutates the contract map.
+ */
+export interface SchemaDriftReport {
+  eventName: string;
+  drifted: boolean;
+  missingFields: string[];
+  unexpectedFields: string[];
+  typeMismatches: string[];
+  recommendedFailureBehavior?: AllowedFailureBehavior;
+}
+
+export function detectSchemaDrift(
+  event: CrossServiceDomainEvent,
+): SchemaDriftReport {
+  const contract = CROSS_SERVICE_CONTRACT_MAP[event.eventName];
+  if (!contract) {
+    return {
+      eventName: event.eventName,
+      drifted: true,
+      missingFields: [],
+      unexpectedFields: [],
+      typeMismatches: [`unregistered event "${event.eventName}"`],
+      recommendedFailureBehavior: 'fail-closed',
+    };
+  }
+
+  const known = new Set(contract.payloadSchema.map((f) => f.name));
+  const payload = event.payload ?? {};
+  const missingFields: string[] = [];
+  const typeMismatches: string[] = [];
+
+  for (const field of contract.payloadSchema) {
+    const value = payload[field.name];
+    if (value === undefined || value === null) {
+      if (field.required) missingFields.push(field.name);
+      continue;
+    }
+    const actual = Array.isArray(value) ? 'array' : typeof value;
+    const expectedJs =
+      field.type === 'address' || field.type === 'bytes32' ? 'string' : field.type;
+    if (actual !== expectedJs) {
+      typeMismatches.push(`${field.name}: expected ${field.type}, got ${actual}`);
+    }
+  }
+
+  const unexpectedFields = Object.keys(payload).filter((k) => !known.has(k));
+  const drifted =
+    missingFields.length > 0 || unexpectedFields.length > 0 || typeMismatches.length > 0;
+
+  return {
+    eventName: event.eventName,
+    drifted,
+    missingFields,
+    unexpectedFields,
+    typeMismatches,
+    recommendedFailureBehavior: drifted ? contract.allowedFailureBehavior : undefined,
+  };
+}

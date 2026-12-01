@@ -105,6 +105,33 @@ flowchart TD
 
 ## 5. Operational Edge Cases
 
+### 5.0 Cross-Service Event Schema Drift Detection
+
+Schema drift occurs when a producer emits a payload whose shape, field types, or SemVer version diverge from the contract matrix in Section 2 and the consumer expectations recorded in `api/src/common/contracts/cross-service-contract-map.ts`.
+
+**Detection paths**
+1. **Normal path**: At publish time the producer validates the outgoing payload against the registered `payloadSchema` for its event name. A payload that conforms to the declared version is forwarded unchanged.
+2. **Failure path (producer-side drift)**: A payload with an unknown required field, a missing required field, a type mismatch, or an unregistered major version is rejected before emission. Behavior follows the event's failure mode: `fail-closed` events revert the transaction; `dead-letter-retry` and `circuit-breaker-pause` events are routed to `queue:dlq:events` with reason `schema-drift`.
+3. **Failure path (consumer-side drift)**: A consumer that receives a payload it cannot parse records a `schema-drift` metric, does not acknowledge the stream entry, and moves the message to the DLQ after the configured retry budget.
+4. **Retry path**: Schema-drift rejections are deterministic and are not retried blindly. Only transient ledger or transport errors use exponential backoff with jitter (up to 5 attempts). Schema-drift DLQ entries are retried only after a compatible consumer or producer is deployed.
+5. **Authorization path**: Only producers registered as owners of an event name in the contract matrix may publish or change its schema. Attempts by an unregistered producer to emit a registered event name are rejected as `unauthorized-producer` and logged to the compliance audit trail; they are never treated as schema evolution.
+
+**Edge cases**
+- A minor (additive) field present in a payload but unknown to an older consumer is not drift; the consumer must ignore unknown optional fields.
+- An `immutable-strict` event (`oracle.provider_slashed`, `order.filled`) with any field-shape change is always drift and always `fail-closed`; no fallback is attempted.
+- A `deprecate-with-fallback` field missing from a payload is resolved to its canonical replacement during the two-minor-version grace window and logged as a warning rather than an error.
+- Drift detection must not block replay of already-finalized ledger events; validation of historical events uses the schema version recorded with the event.
+
+**Recovery and rollback**
+- Halt the offending producer deployment if drift originates from an unannounced major version; roll back to the last compatible release.
+- Inspect rejected payloads in the DLQ before replay (see Scenario 1 in Section 6).
+- Once consumers and producers agree on a version, replay the DLQ entries; the ledger's idempotency index (Section 5.2) prevents duplicate credits during replay.
+- Migration plan: introduce new schema versions as additive fields first, run dual-write for at least one minor cycle, then enforce the new major version and retire the old one.
+
+**Verification**
+- Contract tests should cover: valid payload accepted; missing required field rejected; type mismatch rejected; unknown major version rejected; unauthorized producer rejected; additive optional field accepted by old consumer; DLQ routing for non-`fail-closed` events; and no retry for deterministic drift errors.
+
+
 1. **Out-of-Order Event Processing**:
    - In distributed event streams, `subscription.allocated` could arrive before `bond.issued`.
    - *Mitigation*: The `EventLedger` verifies causal dependencies; orphan child events are staged in an unconfirmed cache until parent sequence confirmation arrives.

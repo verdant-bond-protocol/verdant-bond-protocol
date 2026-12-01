@@ -6,6 +6,7 @@
  * 2. Strict rejection vs. sanitization policies for unknown fields.
  * 3. Deprecated field lifecycles (warn, fallback transform, sunset rejection).
  * 4. Bi-directional forward & backward compatibility transforms.
+ * 5. Cross-service event schema drift detection (fingerprinting + drift report).
  *
  * Resolves Issue #354.
  */
@@ -48,23 +49,18 @@ export interface EntitySchemaDefinition {
   unknownFieldPolicy: UnknownFieldPolicy;
 }
 
-export class SchemaEvolutionError extends Error {
-  readonly code:
-    | 'unknown_field_rejected'
-    | 'deprecated_field_removed'
-    | 'missing_required_field'
-    | 'incompatible_version'
-    | 'migration_failed';
+export type SchemaEvolutionErrorCode =
+  | 'unknown_field_rejected'
+  | 'deprecated_field_removed'
+  | 'missing_required_field'
+  | 'incompatible_version'
+  | 'migration_failed'
+  | 'unauthorized_schema_access';
 
-  constructor(
-    message: string,
-    code:
-      | 'unknown_field_rejected'
-      | 'deprecated_field_removed'
-      | 'missing_required_field'
-      | 'incompatible_version'
-      | 'migration_failed',
-  ) {
+export class SchemaEvolutionError extends Error {
+  readonly code: SchemaEvolutionErrorCode;
+
+  constructor(message: string, code: SchemaEvolutionErrorCode) {
     super(message);
     this.name = 'SchemaEvolutionError';
     this.code = code;
@@ -82,6 +78,204 @@ export interface EgressProjectResult<T = any> {
   projectedData: T;
   targetVersion: SchemaVersion;
   deprecationNotices: string[];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CROSS-SERVICE EVENT SCHEMA DRIFT DETECTION
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Structural description of an event payload as published by a producer or
+ * expected by a consumer. Field types are the canonical type tags.
+ */
+export interface EventSchemaDescriptor {
+  eventType: string;
+  serviceName: string;
+  version: SchemaVersion;
+  fields: SchemaFieldDef[];
+}
+
+export type DriftKind =
+  | 'field_added'
+  | 'field_removed'
+  | 'type_changed'
+  | 'requiredness_changed'
+  | 'version_mismatch';
+
+export interface SchemaDriftIssue {
+  kind: DriftKind;
+  field?: string;
+  detail: string;
+  /** Breaking changes require a major version bump or migration. */
+  breaking: boolean;
+}
+
+export interface SchemaDriftReport {
+  eventType: string;
+  producer: string;
+  consumer: string;
+  drifted: boolean;
+  breaking: boolean;
+  issues: SchemaDriftIssue[];
+  /** Stable SHA-256-like fingerprint of canonical producer shape. */
+  producerFingerprint: string;
+  consumerFingerprint: string;
+}
+
+/**
+ * Deterministic, dependency-free 32-bit FNV-1a hash over a canonical string.
+ * Used to fingerprint event shapes so services can cheaply compare contracts.
+ */
+function fnv1a(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+function canonicalizeFields(fields: SchemaFieldDef[]): string {
+  return [...fields]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((f) => `${f.name}:${f.type}:${f.required ? 'req' : 'opt'}`)
+    .join('|');
+}
+
+export function fingerprintEventSchema(descriptor: EventSchemaDescriptor): string {
+  const canonical = `${descriptor.eventType}@${descriptor.version}#${canonicalizeFields(descriptor.fields)}`;
+  return fnv1a(canonical);
+}
+
+/**
+ * Compares a producer's published event schema against a consumer's expected
+ * schema and reports drift. Breaking drift: removed fields, type changes,
+ * optional→required tightening, or a major version mismatch.
+ */
+export function detectEventSchemaDrift(
+  producer: EventSchemaDescriptor,
+  consumer: EventSchemaDescriptor,
+): SchemaDriftReport {
+  if (producer.eventType !== consumer.eventType) {
+    throw new SchemaEvolutionError(
+      `Event type mismatch: producer "${producer.eventType}" vs consumer "${consumer.eventType}".`,
+      'incompatible_version',
+    );
+  }
+
+  const issues: SchemaDriftIssue[] = [];
+  const producerByName = new Map(producer.fields.map((f) => [f.name, f]));
+  const consumerByName = new Map(consumer.fields.map((f) => [f.name, f]));
+
+  // Consumer expects a field the producer no longer publishes → breaking.
+  for (const [name, cField] of consumerByName) {
+    const pField = producerByName.get(name);
+    if (!pField) {
+      issues.push({
+        kind: 'field_removed',
+        field: name,
+        detail: `Consumer expects "${name}" but producer ${producer.serviceName} no longer publishes it.`,
+        breaking: cField.required,
+      });
+      continue;
+    }
+    if (pField.type !== cField.type) {
+      issues.push({
+        kind: 'type_changed',
+        field: name,
+        detail: `Field "${name}" type changed from ${cField.type} (consumer) to ${pField.type} (producer).`,
+        breaking: true,
+      });
+    }
+    if (pField.required !== cField.required) {
+      // Optional→required on producer is breaking only if consumer omits it.
+      const tightened = pField.required && !cField.required;
+      issues.push({
+        kind: 'requiredness_changed',
+        field: name,
+        detail: `Field "${name}" requiredness changed (consumer: ${cField.required}, producer: ${pField.required}).`,
+        breaking: tightened,
+      });
+    }
+  }
+
+  // Producer publishes a field the consumer doesn't know → additive, non-breaking.
+  for (const [name, pField] of producerByName) {
+    if (!consumerByName.has(name)) {
+      issues.push({
+        kind: 'field_added',
+        field: name,
+        detail: `Producer publishes new field "${name}" unknown to consumer.`,
+        // A new *required* field the consumer cannot supply would break the producer contract for the consumer's writes; treat as non-breaking for reads.
+        breaking: false,
+      });
+    }
+  }
+
+  if (producer.version.split('.')[0] !== consumer.version.split('.')[0]) {
+    issues.push({
+      kind: 'version_mismatch',
+      detail: `Major version mismatch: producer ${producer.version} vs consumer ${consumer.version}.`,
+      breaking: true,
+    });
+  }
+
+  return {
+    eventType: producer.eventType,
+    producer: producer.serviceName,
+    consumer: consumer.serviceName,
+    drifted: issues.length > 0,
+    breaking: issues.some((i) => i.breaking),
+    issues,
+    producerFingerprint: fingerprintEventSchema(producer),
+    consumerFingerprint: fingerprintEventSchema(consumer),
+  };
+}
+
+/**
+ * Authorization gate: only registered producers may publish a schema for an
+ * event type, and consumers may only be checked against schemas they are
+ * entitled to read. Throws on unauthorized access.
+ */
+export interface SchemaAccessPolicy {
+  /** service name -> set of event types it may produce */
+  producers: Record<string, string[]>;
+  /** service name -> set of event types it may consume */
+  consumers: Record<string, string[]>;
+}
+
+export function assertDriftCheckAuthorized(
+  policy: SchemaAccessPolicy,
+  producer: EventSchemaDescriptor,
+  consumer: EventSchemaDescriptor,
+): void {
+  const produces = policy.producers[producer.serviceName] ?? [];
+  if (!produces.includes(producer.eventType)) {
+    throw new SchemaEvolutionError(
+      `Service "${producer.serviceName}" is not authorized to produce "${producer.eventType}".`,
+      'unauthorized_schema_access',
+    );
+  }
+  const consumes = policy.consumers[consumer.serviceName] ?? [];
+  if (!consumes.includes(consumer.eventType)) {
+    throw new SchemaEvolutionError(
+      `Service "${consumer.serviceName}" is not authorized to consume "${consumer.eventType}".`,
+      'unauthorized_schema_access',
+    );
+  }
+}
+
+/**
+ * Authorized drift check: enforces access policy, then detects drift.
+ * Pure function; no side effects, so a failed check leaves no state to roll back.
+ */
+export function checkEventSchemaDrift(
+  policy: SchemaAccessPolicy,
+  producer: EventSchemaDescriptor,
+  consumer: EventSchemaDescriptor,
+): SchemaDriftReport {
+  assertDriftCheckAuthorized(policy, producer, consumer);
+  return detectEventSchemaDrift(producer, consumer);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -214,7 +408,7 @@ export class SchemaEvolutionGuardrails {
     data: Record<string, any>,
     targetVersion: SchemaVersion,
     schema: EntitySchemaDefinition,
-  ): EgressProcessResult {
+  ): EgressProjectResult {
     const deprecationNotices: string[] = [];
     const projected: Record<string, any> = { ...data };
 
