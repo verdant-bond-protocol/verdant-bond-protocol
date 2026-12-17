@@ -183,6 +183,24 @@ describe('StatusService.getPublicStatus', () => {
     expect(serialized).not.toContain('secret-detail');
     expect(report.components.find((c) => c.name === 'oracle-monitoring')?.status).toBe('down');
   });
+
+  it('orders mixed-status incidents and maintenance windows deterministically', async () => {
+    const service = makeService({
+      redisHealthy: true,
+      incidents: [
+        incident({ id: 'i2', status: OracleIncidentStatus.Acknowledged, firstDetectedAt: '2026-01-01T02:00:00.000Z', updatedAt: '2026-01-01T02:00:00.000Z' }),
+        incident({ id: 'i1', status: OracleIncidentStatus.Active, firstDetectedAt: '2026-01-01T03:00:00.000Z', updatedAt: '2026-01-01T03:00:00.000Z' }),
+      ],
+    });
+    const now = Date.parse('2026-01-02T00:00:00.000Z');
+    service.scheduleMaintenance('Completed', new Date(now - DAY(3)).toISOString(), new Date(now - DAY(2)).toISOString(), 'GADMIN', now);
+    service.scheduleMaintenance('In progress', new Date(now - 1000).toISOString(), new Date(now + DAY(1)).toISOString(), 'GADMIN', now);
+    service.scheduleMaintenance('Scheduled', new Date(now + DAY(1)).toISOString(), new Date(now + DAY(2)).toISOString(), 'GADMIN', now);
+
+    const report = await service.getPublicStatus(now);
+    expect(report.incidents.map((i) => i.id)).toEqual(['i1', 'i2']);
+    expect(report.maintenanceWindows.map((w) => w.status)).toEqual(['in_progress', 'scheduled', 'completed']);
+  });
 });
 
 function DAY(n: number): number {

@@ -66,6 +66,46 @@ export class OwnershipTransferService {
     return [...(this.auditTrail.get(resourceId) ?? [])];
   }
 
+  get(transferId: string): OwnershipTransferRecord {
+    const record = this.transfers.get(transferId);
+    if (!record) {
+      throw new OwnershipTransferError(`Transfer "${transferId}" not found.`, 'NOT_FOUND');
+    }
+    this.expireStaleTransfers(record.resourceId);
+    return { ...record };
+  }
+
+  listForResource(resourceId: string): OwnershipTransferRecord[] {
+    this.expireStaleTransfers(resourceId);
+    return [...this.transfers.values()]
+      .filter((t) => t.resourceId === resourceId)
+      .sort((a, b) => {
+        const rank = (s: OwnershipTransferStatus): number =>
+          ({ PENDING: 0, ACCEPTED: 1, REJECTED: 2, CANCELLED: 3, EXPIRED: 4 }[s] ?? 99);
+        const sr = rank(a.status) - rank(b.status);
+        if (sr !== 0) return sr;
+        if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      })
+      .map((t) => ({ ...t }));
+  }
+
+  expire(transferId: string): OwnershipTransferRecord {
+    const record = this.transfers.get(transferId);
+    if (!record) {
+      throw new OwnershipTransferError(`Transfer "${transferId}" not found.`, 'NOT_FOUND');
+    }
+    if (record.status === 'PENDING' && this.now() >= record.expiresAt) {
+      record.status = 'EXPIRED';
+      record.completedAt = this.now();
+      this.appendAudit(record, 'EXPIRED', 'system', 'TTL elapsed');
+    }
+    if (record.status !== 'EXPIRED') {
+      throw new OwnershipTransferError(`Transfer "${transferId}" is ${record.status}.`, 'CONFLICT');
+    }
+    return { ...record };
+  }
+
   initiate(params: {
     resourceId: string;
     actorId: string;
