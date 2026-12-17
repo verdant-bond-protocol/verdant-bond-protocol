@@ -191,10 +191,12 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: MarketplaceController, method: 'runReconciliation', httpMethod: 'POST', path: 'marketplace/reconciliation/run', guards: [], role: 'wallet-header', mutation: true },
   { controller: MarketplaceController, method: 'listReconciliationMismatches', httpMethod: 'GET', path: 'marketplace/reconciliation/mismatches', guards: [], role: 'wallet-header', mutation: false },
   { controller: MarketplaceController, method: 'repairReconciliation', httpMethod: 'POST', path: 'marketplace/reconciliation/repair', guards: [], role: 'wallet-header', mutation: true },
-  // ---- Admin configuration (#408) ----
+  // ---- Admin configuration (#408, #720, #726) ----
   { controller: PolicyConfigController, method: 'getConfiguration', httpMethod: 'GET', path: 'admin/config/policy', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
   { controller: PolicyConfigController, method: 'updateConfiguration', httpMethod: 'PUT', path: 'admin/config/policy', guards: [JwtAuthGuard, AdminGuard, IntentGuard], role: 'admin', mutation: true },
   { controller: PolicyConfigController, method: 'rollback', httpMethod: 'POST', path: 'admin/config/policy/rollback', guards: [JwtAuthGuard, AdminGuard, IntentGuard], role: 'admin', mutation: true },
+  { controller: PolicyConfigController, method: 'previewPermissionDiff', httpMethod: 'POST', path: 'admin/config/policy/permission-diff/preview', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
+  { controller: PolicyConfigController, method: 'simulatePolicy', httpMethod: 'POST', path: 'admin/config/policy/simulate', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
   // ---- Fees (#301); large-integer amount contract in fees.large-integer.contract.spec.ts ----
   { controller: FeesController, method: 'preview', httpMethod: 'POST', path: 'fees/preview', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   // ---- Valuations (#204) & Quotes (#620) ----
