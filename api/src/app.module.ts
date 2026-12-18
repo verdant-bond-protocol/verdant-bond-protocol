@@ -40,6 +40,7 @@ import { RiskModule } from './common/risk/risk.module';
 import { HealthModule } from './health/health.module';
 import { ImportsModule } from './imports/imports.module';
 import { ResilienceModule } from './resilience/resilience.module';
+import { CorrelationIdInterceptor } from './common/interceptors/correlation-id.interceptor';
 
 @Module({
   imports: [
@@ -83,6 +84,7 @@ import { ResilienceModule } from './resilience/resilience.module';
     { provide: APP_INTERCEPTOR, useClass: TelemetryInterceptor },
     { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
     { provide: APP_INTERCEPTOR, useClass: IdempotencyInterceptor },
+    { provide: APP_INTERCEPTOR, useClass: CorrelationIdInterceptor },
     { provide: APP_GUARD, useClass: RateLimitGuard },
     { provide: APP_GUARD, useClass: QuotaGuard },
   ],

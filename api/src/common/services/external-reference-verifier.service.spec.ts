@@ -1,4 +1,5 @@
 import { ExternalReferenceVerifierService, VerificationRequest } from './external-reference-verifier.service';
+import { UrlContentAllowlistService } from '../validation/url-content-allowlist';
 
 describe('ExternalReferenceVerifierService', () => {
   let service: ExternalReferenceVerifierService;
@@ -166,5 +167,57 @@ describe('ExternalReferenceVerifierService', () => {
     expect(results).toHaveLength(2);
     expect(results.every((r) => r.status === 'verified')).toBe(true);
     expect(verifier.getAllVerifications()).toHaveLength(2);
+  });
+
+  describe('strict URL and content allow-list enforcement (#715)', () => {
+    it('blocks SSRF / non-allowlisted URLs before making any outbound fetch', async () => {
+      const mockFetch = jest.fn();
+      const verifier = new ExternalReferenceVerifierService(mockFetch as any, new UrlContentAllowlistService());
+
+      const ssrf = await verifier.verifyReference({
+        id: 'ref_ssrf',
+        url: 'https://169.254.169.254/latest/meta-data/',
+        type: 'HTTPS',
+      });
+      expect(ssrf.status).toBe('failed_terminal');
+      expect(ssrf.attempts).toBe(0);
+      expect(ssrf.errorMessage).toContain('PRIVATE_IP_BLOCKED');
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      const unknownHost = await verifier.verifyReference({
+        id: 'ref_evil',
+        url: 'https://attacker.example/payload.json',
+        type: 'HTTPS',
+      });
+      expect(unknownHost.status).toBe('failed_terminal');
+      expect(unknownHost.attempts).toBe(0);
+      expect(unknownHost.errorMessage).toContain('DISALLOWED_HOST');
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects disallowed response Content-Type and passes redirect: "error" to fetch', async () => {
+      const mockFetch = jest.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? 'text/html' : null) },
+        text: async () => '<html><body>bad</body></html>',
+      });
+
+      const verifier = new ExternalReferenceVerifierService(mockFetch as any, new UrlContentAllowlistService());
+      const res = await verifier.verifyReference({
+        id: 'ref_html',
+        url: 'https://registry.verra.org/v1/project/101',
+        type: 'REGISTRY_DOC',
+      });
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        'https://registry.verra.org/v1/project/101',
+        expect.objectContaining({ redirect: 'error' }),
+      );
+      expect(res.status).toBe('failed_terminal');
+      expect(res.attempts).toBe(1);
+      expect(res.errorMessage).toContain('DISALLOWED_CONTENT_TYPE');
+    });
   });
 });

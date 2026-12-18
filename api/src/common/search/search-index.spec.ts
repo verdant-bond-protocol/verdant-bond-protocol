@@ -116,13 +116,24 @@ describe('Permission-Aware Search Index (#275)', () => {
     });
 
     it('does not return hidden entries for unauthorized viewers', async () => {
+      const secret = 'private negotiation details';
       await service.upsert(
-        createMockEntry({ visibility: VisibilityLevel.HIDDEN, recordId: 'hidden-bond', id: 'hidden-entry' }),
+        createMockEntry({
+          visibility: VisibilityLevel.HIDDEN,
+          recordId: 'hidden-bond',
+          id: 'hidden-entry',
+          ownerAddress: OWNER,
+          permissions: [VIEWER],
+          searchableFields: { name: secret },
+        }),
       );
       await service.upsert(createMockEntry({ recordId: 'public-bond', id: 'public-entry' }));
 
       const result = await service.search(EntityType.BOND, '', VIEWER);
       expect(result.entries.map((e) => e.recordId)).toEqual(['public-bond']);
+      expect(result.total).toBe(1);
+      expect((await service.search(EntityType.BOND, secret, OWNER)).total).toBe(0);
+      expect((await service.search(EntityType.BOND, secret, VIEWER)).entries).toEqual([]);
     });
 
     it('returns restricted entries only for the owner', async () => {
