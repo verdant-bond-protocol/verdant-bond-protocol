@@ -8,10 +8,13 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { ReconciliationModule } from '../reconciliation/reconciliation.module';
 import { SnapshotRestoreVerificationService } from './snapshot-restore-verification.service';
 import { SideEffectCheckpointService } from './side-effect-checkpoint.service';
+import { RepairCheckpointService } from './repair-checkpoint.service';
+import { ResumableRepairOrchestrator } from './resumable-repair.orchestrator';
+import { RepairAdminController } from './repair-admin.controller';
 
 @Module({
   imports: [NotificationsModule, ReconciliationModule],
-  controllers: [RecoveryController],
+  controllers: [RecoveryController, RepairAdminController],
   providers: [
     RecoveryService,
     RollbackVerificationService,
@@ -21,6 +24,8 @@ import { SideEffectCheckpointService } from './side-effect-checkpoint.service';
     BondStateMachine,
     CouponStateMachine,
     SettlementStateMachine,
+    RepairCheckpointService,
+    ResumableRepairOrchestrator,
   ],
   exports: [
     RecoveryService,
@@ -28,6 +33,8 @@ import { SideEffectCheckpointService } from './side-effect-checkpoint.service';
     IncidentDrillService,
     SnapshotRestoreVerificationService,
     SideEffectCheckpointService,
+    RepairCheckpointService,
+    ResumableRepairOrchestrator,
   ],
 })
 export class RecoveryModule {}

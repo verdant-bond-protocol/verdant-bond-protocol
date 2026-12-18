@@ -88,6 +88,16 @@ export class AuthorizationService {
     return this.effectiveStatus(record, now) === AuthorizationStatus.Active;
   }
 
+  /** Whether `subjectAddress` holds a live grant for the exact protected-action scope. */
+  isAuthorized(subjectAddress: string, scope: string, now: number = Date.now()): boolean {
+    return [...this.grants.values()].some(
+      (grant) =>
+        grant.subjectAddress === subjectAddress &&
+        grant.scope === scope &&
+        this.effectiveStatus(grant, now) === AuthorizationStatus.Active,
+    );
+  }
+
   /**
    * Transition every stored grant whose effective status is `Expired` but
    * whose persisted status is still `Active` into `Expired`, recording an

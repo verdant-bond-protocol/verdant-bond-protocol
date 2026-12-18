@@ -47,6 +47,13 @@ Settlement happens in two phases:
 
 Only one finalization can win step 1. If a ruling, a withdrawal and an expiry race, the losers get `conflict` and move no money. While `pendingSettlement` is set, no other split can start, and new evidence is refused.
 
+Evidence appends use the same compare-and-set version. If another evidence
+append wins between the read and write, the service reloads the latest dispute,
+rechecks party authorization, state, deadline and per-party limit, then retries
+the append once. Distinct concurrent evidence is preserved; a matching retry
+returns the already-stored item. A second conflict is returned to the caller
+as retryable, and a settlement or deadline transition is never overridden.
+
 ## Errors
 
 Every error is a `DisputeError` with a `code`. `retryable` is true for `conflict`, `hold_failed` and `settlement_failed`.
@@ -72,7 +79,8 @@ Every error is a `DisputeError` with a `code`. `retryable` is true for `conflict
 | Two identical `open` calls race | the loser sees the winner's record and returns it; the hold is kept | none needed |
 | `settle` fails during a ruling, withdrawal or expiry | status unchanged, `pendingSettlement` set | repeat the same call, or let `sweep` finish it. `sweep` finishes a pending settlement even after the resolution deadline, so an accepted ruling is never replaced by an expiry |
 | The final write fails after `settle` succeeded | `pendingSettlement` still set | the next retry or `sweep` calls `settle` again with the **same** split (the ledger must treat this as a no-op), then writes the final state |
-| A write loses compare-and-set | `conflict`, no side effects | re-read and retry |
+| An evidence append loses compare-and-set once | latest state is re-read and evidence is safely appended if still allowed | automatic single retry; otherwise retry with fresh state |
+| A settlement or other write loses compare-and-set | `conflict`, no side effects | re-read and retry |
 | One dispute fails inside `sweep` | listed in `report.failed`; the others are still processed | the next `sweep` picks it up |
 
 Idempotent retries:

@@ -13,20 +13,42 @@ export interface ExportableProject {
   createdAt: string;
 }
 
+export type ProjectExportField =
+  | 'id'
+  | 'name'
+  | 'status'
+  | 'methodology'
+  | 'country'
+  | 'totalAreaHa'
+  | 'carbonSequestrationEstimate'
+  | 'ownerAddress'
+  | 'metadataIpfsHash'
+  | 'createdAt';
+
+const PUBLIC_FIELDS: ProjectExportField[] = [
+  'id',
+  'name',
+  'status',
+  'methodology',
+  'country',
+  'totalAreaHa',
+  'carbonSequestrationEstimate',
+];
+
+const OWNER_ONLY_FIELDS: ProjectExportField[] = ['ownerAddress', 'metadataIpfsHash', 'createdAt'];
+
 @Injectable()
 export class PrivacyExportService {
-  exportProject(project: ExportableProject, viewerAddress: string) {
-    const isOwner = viewerAddress === project.ownerAddress;
+  allowedFields(viewerAddress: string, ownerAddress: string): ProjectExportField[] {
+    return viewerAddress === ownerAddress ? [...PUBLIC_FIELDS, ...OWNER_ONLY_FIELDS] : [...PUBLIC_FIELDS];
+  }
+
+  exportProject(project: ExportableProject, viewerAddress: string, requestedFields?: ProjectExportField[]) {
     if (!viewerAddress) throw new ForbiddenException('Authenticated wallet required');
-    const publicFields = {
-      id: project.id,
-      name: project.name,
-      status: project.status,
-      methodology: project.methodology,
-      country: project.country,
-      totalAreaHa: project.totalAreaHa,
-      carbonSequestrationEstimate: project.carbonSequestrationEstimate,
-    };
-    return isOwner ? { ...publicFields, ownerAddress: project.ownerAddress, metadataIpfsHash: project.metadataIpfsHash, createdAt: project.createdAt } : publicFields;
+    const allowed = this.allowedFields(viewerAddress, project.ownerAddress);
+    const selected = (requestedFields?.length ? requestedFields : allowed).filter((f): f is ProjectExportField => allowed.includes(f));
+    const out: Partial<Record<ProjectExportField, unknown>> = {};
+    for (const field of selected) out[field] = project[field];
+    return out;
   }
 }

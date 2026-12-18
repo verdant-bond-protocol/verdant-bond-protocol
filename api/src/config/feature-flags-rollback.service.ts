@@ -1,5 +1,11 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { FeatureFlag, FeatureFlagsService } from './feature-flags.service';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  FeatureFlag,
+  FeatureFlagStatus,
+  FeatureFlagsService,
+  FeatureRolloutActor,
+  SorobanRolloutGuardrail,
+} from './feature-flags.service';
 
 export interface HealthMetric {
   name: string;
@@ -16,19 +22,34 @@ export interface RollbackVerification {
   lastVerified: number;
   automaticRollbackEnabled: boolean;
   rollbackReason?: string;
+  rolledBackAt?: number;
 }
 
+export interface AuthorizedReEnableOptions {
+  reason?: string;
+  /** Re-enable in staged canary mode (10%) rather than jumping straight to 100%. */
+  canaryMode?: boolean;
+  /** Minimum cooldown window (ms) after automatic rollback before re-enabling. */
+  cooldownMs?: number;
+  /** Optional idempotency key for safe retries. */
+  operationId?: string;
+  /** Optional Soroban contract & ledger freshness verification. */
+  sorobanGuardrail?: SorobanRolloutGuardrail;
+}
+
+const MAX_METRICS_HISTORY_PER_FLAG = 500;
+const CRITICAL_INVARIANT_METRICS = new Set(['inconsistent_state_count']);
+
 /**
- * Feature-flag rollout guard with automatic rollback verification (#372).
+ * Feature-flag rollout guard with automatic rollback verification (#372, #733).
  *
  * Monitors health metrics during feature rollout and automatically rolls back
  * if thresholds are breached (e.g., error rate > 5%, latency > 500ms, etc).
  *
- * Verifies:
- * - Error rate thresholds
- * - Latency percentiles (p99)
- * - Resource utilization
- * - Data consistency checks
+ * Complexity:
+ * - `updateHealthMetrics`, `verifyHealthBeforeRollout`, `authorizedReEnableAfterRollback`:
+ *   O(M) where M is the fixed set of 5 health metrics -> O(1) time.
+ * - `healthMetricsHistory` is strictly bounded to MAX_METRICS_HISTORY_PER_FLAG per flag.
  */
 @Injectable()
 export class FeatureFlagsRollbackService {
@@ -42,14 +63,18 @@ export class FeatureFlagsRollbackService {
 
   private initializeRollbackVerifications(): void {
     for (const flag of Object.values(FeatureFlag)) {
-      const isEnabled = this.featureFlagsService.isEnabled(flag);
+      const isEnabled = this.isFlagCurrentlyActive(flag);
+      const envAutoRollback = process.env[`${flag}_AUTO_ROLLBACK`];
+      const automaticRollbackEnabled =
+        envAutoRollback === undefined ? true : envAutoRollback.toLowerCase() === 'true';
+
       this.rollbackVerifications.set(flag, {
         flag,
         enabled: isEnabled,
         enabledAt: isEnabled ? Date.now() : 0,
         healthMetrics: this.initializeDefaultMetrics(),
         lastVerified: Date.now(),
-        automaticRollbackEnabled: process.env[`${flag}_AUTO_ROLLBACK`]?.toLowerCase() === 'true' ?? true,
+        automaticRollbackEnabled,
       });
     }
   }
@@ -66,6 +91,7 @@ export class FeatureFlagsRollbackService {
 
   /**
    * Update health metrics for a feature and verify if rollback is needed.
+   * Rejects non-finite or negative metric values without corrupting state.
    */
   updateHealthMetrics(flag: FeatureFlag, metrics: Partial<HealthMetric>[]): boolean {
     const verification = this.rollbackVerifications.get(flag);
@@ -73,13 +99,33 @@ export class FeatureFlagsRollbackService {
       return false;
     }
 
+    if (!Array.isArray(metrics)) {
+      throw new BadRequestException('metrics must be an array');
+    }
+
+    const updateMap = new Map<string, number>();
+    for (const m of metrics) {
+      if (!m || typeof m.name !== 'string' || m.name.length === 0) continue;
+      if (m.value !== undefined) {
+        if (typeof m.value !== 'number' || !Number.isFinite(m.value) || m.value < 0) {
+          throw new BadRequestException(`Metric "${m.name}" value must be a non-negative finite number`);
+        }
+        updateMap.set(m.name, m.value);
+      }
+    }
+
+    // Keep enabled state synchronized with live FeatureFlagsService state
+    if (this.isFlagCurrentlyActive(flag)) {
+      verification.enabled = true;
+    }
+
     const updated = verification.healthMetrics.map((existing) => {
-      const update = metrics.find((m) => m.name === existing.name);
-      if (update) {
+      const nextVal = updateMap.get(existing.name);
+      if (nextVal !== undefined) {
         return {
           ...existing,
-          value: update.value ?? existing.value,
-          breached: update.value != null && update.value > existing.threshold,
+          value: nextVal,
+          breached: nextVal > existing.threshold,
         };
       }
       return existing;
@@ -88,14 +134,27 @@ export class FeatureFlagsRollbackService {
     verification.healthMetrics = updated;
     verification.lastVerified = Date.now();
 
-    // Store history for analysis
-    if (!this.healthMetricsHistory.has(flag)) {
-      this.healthMetricsHistory.set(flag, []);
+    // Store bounded history for analysis
+    let history = this.healthMetricsHistory.get(flag);
+    if (!history) {
+      history = [];
+      this.healthMetricsHistory.set(flag, history);
     }
-    this.healthMetricsHistory.get(flag)!.push([...updated]);
+    if (history.length >= MAX_METRICS_HISTORY_PER_FLAG) {
+      history.shift();
+    }
+    history.push(updated.map((m) => ({ ...m })));
 
     const hasBreaches = updated.some((m) => m.breached);
-    if (hasBreaches && verification.enabled && verification.automaticRollbackEnabled) {
+    const hasCriticalInvariantBreach = updated.some(
+      (m) => m.breached && CRITICAL_INVARIANT_METRICS.has(m.name),
+    );
+
+    if (
+      hasBreaches &&
+      verification.automaticRollbackEnabled &&
+      (verification.enabled || hasCriticalInvariantBreach)
+    ) {
       this.triggerAutomaticRollback(flag, updated);
       return true;
     }
@@ -108,6 +167,7 @@ export class FeatureFlagsRollbackService {
     const breachDetails = breachedMetrics.filter((m) => m.breached).map((m) => `${m.name}=${m.value}`).join(', ');
 
     verification.enabled = false;
+    verification.rolledBackAt = Date.now();
     verification.rollbackReason = `Automatic rollback triggered: ${breachDetails}`;
     this.featureFlagsService.emergencyDisable(flag, verification.rollbackReason);
 
@@ -125,7 +185,9 @@ export class FeatureFlagsRollbackService {
       return { healthy: false, issues: [`Feature ${flag} not found`] };
     }
 
-    const issues = verification.healthMetrics.filter((m) => m.breached).map((m) => `${m.name} exceeded: ${m.value} > ${m.threshold}`);
+    const issues = verification.healthMetrics
+      .filter((m) => m.breached)
+      .map((m) => `${m.name} exceeded: ${m.value} > ${m.threshold}`);
 
     return {
       healthy: issues.length === 0,
@@ -156,11 +218,13 @@ export class FeatureFlagsRollbackService {
    */
   getMetricsHistory(flag: FeatureFlag, limit: number = 100): HealthMetric[][] {
     const history = this.healthMetricsHistory.get(flag) ?? [];
-    return history.slice(Math.max(0, history.length - limit));
+    const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 100;
+    return history.slice(Math.max(0, history.length - safeLimit));
   }
 
   /**
    * Manually re-enable a feature after rollback (requires health verification).
+   * Preserves existing contract.
    */
   reEnableAfterRollback(flag: FeatureFlag): { success: boolean; reason?: string } {
     const verification = this.verifyHealthBeforeRollout(flag);
@@ -178,5 +242,58 @@ export class FeatureFlagsRollbackService {
     }
 
     return { success: true };
+  }
+
+  /**
+   * Authorized, cooldown-guarded, staged re-enablement after automatic rollback (#733).
+   * Supports canary recovery (default 10%) and idempotent retries via `operationId`.
+   */
+  authorizedReEnableAfterRollback(
+    flag: FeatureFlag,
+    actor: FeatureRolloutActor,
+    options: AuthorizedReEnableOptions = {},
+  ): { success: boolean; replayed?: boolean; reason?: string } {
+    // Enforce RBAC before checking cooldown so unauthorized callers cannot probe rollback timing
+    this.featureFlagsService.assertActorAuthorized(actor, false);
+
+    const health = this.verifyHealthBeforeRollout(flag);
+    const rollbackStatus = this.rollbackVerifications.get(flag);
+
+    if (
+      options.cooldownMs !== undefined &&
+      rollbackStatus?.rolledBackAt &&
+      Date.now() - rollbackStatus.rolledBackAt < options.cooldownMs
+    ) {
+      const remaining = options.cooldownMs - (Date.now() - rollbackStatus.rolledBackAt);
+      return {
+        success: false,
+        reason: `Rollback cooldown active: wait ${remaining}ms before re-enabling ${flag}`,
+      };
+    }
+
+    const transition = this.featureFlagsService.transitionFeature(
+      {
+        flag,
+        action: options.canaryMode ? 'canary' : 'enable',
+        reason: options.reason ?? 'Authorized recovery after health verification passed',
+        operationId: options.operationId,
+        healthGate: health,
+        sorobanGuardrail: options.sorobanGuardrail,
+      },
+      actor,
+    );
+
+    if (rollbackStatus && !transition.replayed) {
+      rollbackStatus.enabled = true;
+      rollbackStatus.enabledAt = Date.now();
+      rollbackStatus.rollbackReason = undefined;
+    }
+
+    return { success: true, replayed: transition.replayed };
+  }
+
+  private isFlagCurrentlyActive(flag: FeatureFlag): boolean {
+    const state = this.featureFlagsService.getAllFlags()[flag];
+    return state?.status === FeatureFlagStatus.ENABLED;
   }
 }
