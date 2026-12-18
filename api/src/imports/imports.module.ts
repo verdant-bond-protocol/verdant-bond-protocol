@@ -7,11 +7,12 @@ import { BulkImportService } from '../common/services/bulk-import.service';
 import { ImportPipelineService } from './import-pipeline.service';
 import { ImportsController as PipelineImportsController } from './imports.controller';
 import { KycImportSink } from './kyc-import.sink';
+import { EvidenceProvenanceService } from './evidence-provenance.service';
 
 @Module({
   imports: [AuthModule, AuditModule],
   controllers: [LongRunningImportsController, PipelineImportsController],
-  providers: [ImportsService, BulkImportService, ImportPipelineService, KycImportSink],
-  exports: [ImportsService, ImportPipelineService],
+  providers: [ImportsService, BulkImportService, ImportPipelineService, KycImportSink, EvidenceProvenanceService],
+  exports: [ImportsService, ImportPipelineService, EvidenceProvenanceService],
 })
 export class ImportsModule {}

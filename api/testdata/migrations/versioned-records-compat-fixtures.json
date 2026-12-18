@@ -1,0 +1,214 @@
+{
+  "version": "1.0.0",
+  "description": "Declarative versioned bond record migration compatibility fixtures (#700) covering v1.0.0, v1.1.0, v1.2.0 and v2.0.0 across normal, rollback, failure, retry and authorization paths.",
+  "fixtures": {
+    "upgrade_v1_0_0_to_v2_0_0": {
+      "category": "normal",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "1.0.0", "migratedAt": 1700000000000 },
+        "data": {
+          "id": "bond-v100",
+          "symbol": "VRT-AMZ-01",
+          "faceValue": "1000000",
+          "interestRate": 0.05,
+          "projectId": "proj-amazon-01"
+        }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": true,
+      "expectedChanged": true,
+      "expectedReplay": false,
+      "expectedTransformsApplied": 3,
+      "expectedDataSubset": {
+        "id": "bond-v100",
+        "projectRegistryId": "proj-amazon-01",
+        "creditType": "Carbon",
+        "maturityStatus": "Active",
+        "totalSubscribed": "0",
+        "status": "Active"
+      }
+    },
+    "upgrade_v1_1_0_to_v2_0_0": {
+      "category": "normal",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "1.1.0", "migratedAt": 1700000000000 },
+        "data": {
+          "id": "bond-v110",
+          "symbol": "VRT-MNG-02",
+          "faceValue": "2500000",
+          "creditType": "BlueCarbon",
+          "maturityStatus": "Active",
+          "projectId": "proj-mangrove-02"
+        }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": true,
+      "expectedChanged": true,
+      "expectedReplay": false,
+      "expectedTransformsApplied": 2,
+      "expectedDataSubset": {
+        "id": "bond-v110",
+        "creditType": "BlueCarbon",
+        "totalSubscribed": "0",
+        "projectRegistryId": "proj-mangrove-02",
+        "status": "Active"
+      }
+    },
+    "upgrade_v1_2_0_to_v2_0_0": {
+      "category": "normal",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "1.2.0", "migratedAt": 1700000000000 },
+        "data": {
+          "id": "bond-v120",
+          "symbol": "VRT-BIO-03",
+          "faceValue": "500000",
+          "creditType": "Biodiversity",
+          "maturityStatus": "Active",
+          "totalSubscribed": "125000",
+          "projectId": "proj-corridor-03"
+        }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": true,
+      "expectedChanged": true,
+      "expectedReplay": false,
+      "expectedTransformsApplied": 1,
+      "expectedDataSubset": {
+        "id": "bond-v120",
+        "totalSubscribed": "125000",
+        "projectRegistryId": "proj-corridor-03",
+        "status": "Active"
+      }
+    },
+    "rollback_v2_0_0_to_v1_2_0": {
+      "category": "rollback",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "2.0.0", "migratedAt": 1700000000000 },
+        "data": {
+          "id": "bond-v200-rb",
+          "faceValue": "750000",
+          "creditType": "Carbon",
+          "maturityStatus": "Active",
+          "totalSubscribed": "200000",
+          "projectRegistryId": "proj-wetland-04",
+          "status": "Active"
+        }
+      },
+      "targetVersion": "1.2.0",
+      "expectedOk": true,
+      "expectedChanged": true,
+      "expectedReplay": false,
+      "expectedTransformsApplied": 1,
+      "expectedDataSubset": {
+        "id": "bond-v200-rb",
+        "projectId": "proj-wetland-04",
+        "totalSubscribed": "200000"
+      },
+      "expectedAbsentKeys": ["projectRegistryId", "status"]
+    },
+    "rollback_v2_0_0_to_v1_0_0": {
+      "category": "rollback",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "2.0.0", "migratedAt": 1700000000000 },
+        "data": {
+          "id": "bond-v200-rb10",
+          "faceValue": "900000",
+          "creditType": "Carbon",
+          "maturityStatus": "Active",
+          "totalSubscribed": "10000",
+          "projectRegistryId": "proj-forest-05",
+          "status": "Active"
+        }
+      },
+      "targetVersion": "1.0.0",
+      "expectedOk": true,
+      "expectedChanged": true,
+      "expectedReplay": false,
+      "expectedTransformsApplied": 3,
+      "expectedDataSubset": {
+        "id": "bond-v200-rb10",
+        "faceValue": "900000",
+        "projectId": "proj-forest-05"
+      },
+      "expectedAbsentKeys": ["projectRegistryId", "status", "maturityStatus", "creditType", "totalSubscribed"]
+    },
+    "retry_already_at_v2_0_0": {
+      "category": "retry",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "2.0.0", "migratedFrom": "1.2.0", "migratedAt": 1700000123456 },
+        "data": {
+          "id": "bond-already-v2",
+          "faceValue": "100000",
+          "projectRegistryId": "proj-stable-06",
+          "status": "Active"
+        }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": true,
+      "expectedChanged": false,
+      "expectedReplay": true,
+      "expectedTransformsApplied": 0,
+      "expectedPreservedMigratedAt": 1700000123456
+    },
+    "failure_missing_schema_metadata": {
+      "category": "failure",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "data": { "id": "bond-corrupt" }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": false,
+      "expectedErrorCode": "invalid_record"
+    },
+    "failure_unsupported_source_version": {
+      "category": "failure",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "0.9.0", "migratedAt": 1700000000000 },
+        "data": { "id": "bond-ancient" }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": false,
+      "expectedErrorCode": "invalid_record"
+    },
+    "failure_unsupported_target_version": {
+      "category": "failure",
+      "actor": { "id": "ops-admin-1", "roles": ["admin"] },
+      "record": {
+        "metadata": { "version": "1.0.0", "migratedAt": 1700000000000 },
+        "data": { "id": "bond-future", "projectId": "p-1" }
+      },
+      "targetVersion": "3.0.0",
+      "expectedOk": false,
+      "expectedErrorCode": "unsupported_version"
+    },
+    "authorization_non_admin_rejected": {
+      "category": "authorization",
+      "actor": { "id": "investor-42", "roles": ["investor"] },
+      "record": {
+        "metadata": { "version": "1.0.0", "migratedAt": 1700000000000 },
+        "data": { "id": "bond-unauth", "projectId": "p-2" }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": false,
+      "expectedErrorCode": "migration_forbidden"
+    },
+    "authorization_anonymous_rejected": {
+      "category": "authorization",
+      "actor": { "id": "", "roles": [] },
+      "record": {
+        "metadata": { "version": "1.2.0", "migratedAt": 1700000000000 },
+        "data": { "id": "bond-anon", "projectId": "p-3" }
+      },
+      "targetVersion": "2.0.0",
+      "expectedOk": false,
+      "expectedErrorCode": "migration_forbidden"
+    }
+  }
+}
