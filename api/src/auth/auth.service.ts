@@ -22,6 +22,7 @@ import { ChallengeResponse, AuthTokenResponse, UserProfileResponse } from './int
 import { ConfigService } from '../config/config.service';
 import { RbacService } from './rbac.service';
 import { SessionService } from './session.service';
+import { SYSTEM_SECURITY_ACTOR } from './session-revocation.interface';
 
 const CHALLENGE_TTL_SECONDS = 300;
 
@@ -222,11 +223,36 @@ export class AuthService {
         throw new UnauthorizedException('Invalid refresh token');
       }
       // A stale/revoked refresh token must not mint a fresh access token.
-      await this.sessions.assertActive({
-        sub: payload.sub,
-        sv: payload.sv,
-        jti: payload.jti,
-      });
+      // Per NIST SP 800-63B / OAuth reuse detection (#721), re-presenting a
+      // revoked or stale refresh token signals potential token theft and
+      // triggers automatic security-event invalidation across all sessions.
+      try {
+        await this.sessions.assertActive({
+          sub: payload.sub,
+          sv: payload.sv,
+          jti: payload.jti,
+        });
+      } catch (sessionError) {
+        if (
+          sessionError instanceof UnauthorizedException &&
+          typeof this.sessions.invalidateOnSecurityEvent === 'function'
+        ) {
+          const eventId = `refresh-reuse:${payload.sub.toLowerCase()}:${payload.jti ?? 'legacy'}:${payload.sv ?? 0}`;
+          await this.sessions
+            .invalidateOnSecurityEvent(
+              {
+                eventId,
+                eventType: 'REFRESH_TOKEN_REUSE',
+                targetAddress: payload.sub,
+                scope: 'all_sessions',
+                reason: 'Revoked or stale refresh token presented; invalidating all sessions',
+              },
+              SYSTEM_SECURITY_ACTOR,
+            )
+            .catch(() => undefined);
+        }
+        throw sessionError;
+      }
 
       // Recalculate roles just in case they changed
       const roles = this.rbacService.getUserRoles(payload.sub);

@@ -1,13 +1,35 @@
-import { Controller, Get, Post, Body, Query, UseGuards, HttpStatus, HttpCode } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Optional,
+  Post,
+  Query,
+  Req,
+  ServiceUnavailableException,
+  UseGuards,
+} from '@nestjs/common';
 import { OpsService } from './ops.service';
 import { OpsDashboardResponse } from './interfaces/ops-dashboard.interface';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
+import { AuthenticatedRequest } from '../common/interfaces/authenticated-request.interface';
+import {
+  DataRetentionService,
+  RetentionEnforcementVerificationReport,
+  VerifiedCleanupResult,
+} from './data-retention.service';
 import { SyntheticJourneyMonitor, SyntheticJourneyConfig, JourneyReport, JourneyRuntime } from './synthetic-journey.monitor';
 
 @Controller('ops')
 export class OpsController {
-  constructor(private readonly opsService: OpsService) {}
+  constructor(
+    private readonly opsService: OpsService,
+    @Optional() private readonly dataRetention?: DataRetentionService,
+  ) {}
 
   /**
    * Admin dashboard: shows health of oracle, marketplace, and bonds systems.
@@ -78,5 +100,74 @@ export class OpsController {
 
     const monitor = new SyntheticJourneyMonitor(config, runtime);
     return monitor.run();
+  }
+
+  /**
+   * Read-only verification of data retention enforcement across all classified
+   * directories (#719). Requires authenticated admin privileges.
+   */
+  @Get('retention/verify')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async verifyRetentionEnforcement(
+    @Req() req: AuthenticatedRequest,
+    @Query('maxHoldLoadAttempts') maxHoldLoadAttemptsStr?: string,
+    @Query('requireProtectedRecords') requireProtectedRecords?: string,
+  ): Promise<RetentionEnforcementVerificationReport> {
+    if (!this.dataRetention) {
+      throw new ServiceUnavailableException('Data retention service is not available');
+    }
+    const maxHoldLoadAttempts = maxHoldLoadAttemptsStr
+      ? parseInt(maxHoldLoadAttemptsStr, 10)
+      : 1;
+    if (Number.isNaN(maxHoldLoadAttempts)) {
+      throw new BadRequestException('maxHoldLoadAttempts must be an integer');
+    }
+
+    return this.dataRetention.verifyRetentionEnforcement(
+      {
+        id: req.user?.walletAddress,
+        roles: req.user?.roles,
+        isAdmin: true,
+      },
+      {
+        maxHoldLoadAttempts,
+        requireProtectedRecords: requireProtectedRecords === 'true',
+      },
+    );
+  }
+
+  /**
+   * Execute preview -> enforce -> verify data retention cleanup (#719).
+   * Requires authenticated admin privileges.
+   */
+  @Post('retention/verify-run')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  @HttpCode(HttpStatus.OK)
+  async runVerifiedRetentionCleanup(
+    @Req() req: AuthenticatedRequest,
+    @Query('maxHoldLoadAttempts') maxHoldLoadAttemptsStr?: string,
+    @Query('requireProtectedRecords') requireProtectedRecords?: string,
+  ): Promise<VerifiedCleanupResult> {
+    if (!this.dataRetention) {
+      throw new ServiceUnavailableException('Data retention service is not available');
+    }
+    const maxHoldLoadAttempts = maxHoldLoadAttemptsStr
+      ? parseInt(maxHoldLoadAttemptsStr, 10)
+      : 1;
+    if (Number.isNaN(maxHoldLoadAttempts)) {
+      throw new BadRequestException('maxHoldLoadAttempts must be an integer');
+    }
+
+    return this.dataRetention.runVerifiedCleanup(
+      {
+        id: req.user?.walletAddress,
+        roles: req.user?.roles,
+        isAdmin: true,
+      },
+      {
+        maxHoldLoadAttempts,
+        requireProtectedRecords: requireProtectedRecords === 'true',
+      },
+    );
   }
 }
