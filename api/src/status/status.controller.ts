@@ -1,4 +1,17 @@
-import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
@@ -10,7 +23,12 @@ import { ComponentStatus, MaintenanceWindowRecord, MaintenanceWindowStatus, Stat
 import { ScheduleMaintenanceDto } from './dto/schedule-maintenance.dto';
 import { ArchiveMaintenanceDto } from './dto/archive-maintenance.dto';
 import { ReleaseGateService } from './release-gate/release-gate.service';
-import { ReleaseGateEvaluation, ReleaseGateBypassInfo } from './release-gate/release-gate.interface';
+import {
+  ReleaseGateEvaluation,
+  ReleaseGateBypassInfo,
+  ReleaseReadinessGateReport,
+  ReleaseReadinessHistoryEntry,
+} from './release-gate/release-gate.interface';
 import { ReleaseGateBypassDto } from './release-gate/dto/release-gate-bypass.dto';
 
 /** An admin-facing window: the record plus its derived schedule state. */
@@ -61,7 +79,7 @@ export class StatusController {
   }
 
   /**
-   * Configure administrative bypass for release gate (#473).
+   * Configure administrative bypass for release gate (#473, #737).
    * Used for emergency deployments or canary environments.
    */
   @Post('release-gate/bypass')
@@ -72,12 +90,76 @@ export class StatusController {
     @Body() dto: ReleaseGateBypassDto,
     @Req() req: AuthenticatedRequest,
   ): ReleaseGateBypassInfo {
-    return this.releaseGate.setBypass(
+    return this.releaseGate.setBypassAuthorized(
+      req.user,
       dto.enable,
       dto.reason,
-      req.user.walletAddress,
       dto.expiresAt,
     );
+  }
+
+  /**
+   * Full release readiness gate evaluation (#737): contract schema & callables,
+   * storage fixtures, migration readiness, protocol status, and unified rollback plan.
+   */
+  @Get('release-gate/readiness')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  getReleaseReadinessGate(
+    @Req() req: AuthenticatedRequest,
+    @Query('migrationIds') migrationIds?: string,
+    @Query('maxRpcRetries') maxRpcRetriesStr?: string,
+  ): Promise<ReleaseReadinessGateReport> {
+    const releaseMigrationIds = migrationIds
+      ?.split(',')
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const maxRpcRetries = maxRpcRetriesStr !== undefined ? Number(maxRpcRetriesStr) : undefined;
+    if (maxRpcRetries !== undefined && !Number.isInteger(maxRpcRetries)) {
+      throw new BadRequestException('maxRpcRetries must be an integer');
+    }
+    return this.releaseGate.evaluateReadinessGate(
+      {
+        forceRefresh: false,
+        releaseMigrationIds: releaseMigrationIds?.length ? releaseMigrationIds : undefined,
+        maxRpcRetries,
+        requireAuth: true,
+      },
+      req.user,
+    );
+  }
+
+  /**
+   * Trigger a forced, non-cached release readiness gate evaluation (#737).
+   */
+  @Post('release-gate/readiness/evaluate')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  @HttpCode(HttpStatus.OK)
+  evaluateReleaseReadinessGate(
+    @Req() req: AuthenticatedRequest,
+    @Body() body?: { releaseMigrationIds?: string[]; maxRpcRetries?: number; maxDryRunAgeMs?: number },
+  ): Promise<ReleaseReadinessGateReport> {
+    return this.releaseGate.evaluateReadinessGate(
+      {
+        forceRefresh: true,
+        releaseMigrationIds: body?.releaseMigrationIds,
+        maxRpcRetries: body?.maxRpcRetries,
+        maxDryRunAgeMs: body?.maxDryRunAgeMs,
+        requireAuth: true,
+      },
+      req.user,
+    );
+  }
+
+  /**
+   * Inspect recent release readiness gate evaluation history (#737).
+   */
+  @Get('release-gate/history')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  getReleaseReadinessHistory(@Req() req: AuthenticatedRequest): ReleaseReadinessHistoryEntry[] {
+    return this.releaseGate.getReadinessHistory(req.user);
   }
 
   @Post('maintenance')

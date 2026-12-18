@@ -1,6 +1,15 @@
 import { BadRequestException, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { Pool } from 'pg';
+import {
+  BeginResult,
+  DeliveryChannel,
+  DeliveryReceipt,
+  DeliveryReceiptActor,
+  DeliveryReceiptLedger,
+  DeliveryReceiptSummary,
+  deliveryKey,
+} from './delivery-receipts';
 
 export const OPTIONAL_NOTIFICATION_CATEGORIES = ['bond_updates', 'coupon_updates', 'project_reports'] as const;
 export const MANDATORY_NOTIFICATION_CATEGORIES = ['compliance', 'security', 'settlement_failure'] as const;
@@ -86,6 +95,12 @@ export interface PreferenceHistoryEntry {
   reason: string;
 }
 
+export interface ChannelDeliveryBeginResult {
+  suppressedByPreference: boolean;
+  duplicate: boolean;
+  receipt: DeliveryReceipt | null;
+}
+
 @Injectable()
 export class NotificationsService implements OnModuleInit, OnModuleDestroy {
   private notifications: Notification[] = [];
@@ -97,6 +112,10 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
    * produces a second decision or a second inbox entry.
    */
   private readonly decidedEvents = new Set<string>();
+  /**
+   * Per-(user, event, channel) delivery deduplication and receipt ledger (#718).
+   */
+  private readonly deliveryLedger = new DeliveryReceiptLedger();
   /** In-memory fallback for preference history when no DB is configured. */
   private preferenceHistory: PreferenceHistoryEntry[] = [];
   private readonly pool = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL }) : null;
@@ -139,6 +158,44 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
       [DEDUPE_RESTORE_WINDOW_DAYS],
     );
     for (const row of decided.rows) this.decidedEvents.add(decisionKey(row.user_id, row.event_id));
+
+    await this.pool.query(`CREATE TABLE IF NOT EXISTS notification_delivery_receipts (
+      delivery_key TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      status TEXT NOT NULL,
+      provider_receipt_id TEXT,
+      delivered_at TIMESTAMPTZ,
+      next_retry_at TIMESTAMPTZ,
+      attempts JSONB NOT NULL,
+      requeue_history JSONB,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`);
+    await this.pool.query(`CREATE INDEX IF NOT EXISTS notification_delivery_receipts_user_idx
+      ON notification_delivery_receipts (user_id, updated_at DESC)`);
+
+    const storedReceipts = await this.pool.query(
+      `SELECT delivery_key, user_id, event_id, channel, status, provider_receipt_id,
+              delivered_at, next_retry_at, attempts, requeue_history
+         FROM notification_delivery_receipts
+        WHERE updated_at > now() - make_interval(days => $1)`,
+      [DEDUPE_RESTORE_WINDOW_DAYS],
+    );
+    for (const row of storedReceipts.rows) {
+      this.deliveryLedger.hydrate({
+        key: row.delivery_key,
+        userId: row.user_id,
+        eventId: row.event_id,
+        channel: row.channel as DeliveryChannel,
+        status: row.status,
+        providerReceiptId: row.provider_receipt_id ?? undefined,
+        deliveredAt: row.delivered_at ? new Date(row.delivered_at).toISOString() : undefined,
+        nextRetryAt: row.next_retry_at ? new Date(row.next_retry_at).toISOString() : undefined,
+        attempts: row.attempts ?? [],
+        requeueHistory: row.requeue_history ?? undefined,
+      });
+    }
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -339,7 +396,154 @@ export class NotificationsService implements OnModuleInit, OnModuleDestroy {
       mandatory,
     };
     this.notifications.push(notification);
+
+    // Record an immediate in-app delivery receipt (#718).
+    if (data.userId && data.eventId) {
+      const now = notification.createdAt.getTime();
+      const claim = this.deliveryLedger.begin(data.userId, data.eventId, 'in_app', now);
+      if (!claim.duplicate) {
+        const confirmed = this.deliveryLedger.confirm(
+          claim.receipt.key,
+          `in_app:${notification.id}`,
+          now,
+        );
+        this.persistDeliveryReceipt(confirmed);
+      }
+    }
+
     return notification;
+  }
+
+  /**
+   * Claim a deduplicated delivery slot for `(userId, eventId, channel)` (#718).
+   * When `type` is provided, enforces user opt-out preferences for optional
+   * categories while always permitting mandatory security/compliance/settlement alerts.
+   */
+  beginChannelDelivery(
+    userId: string,
+    eventId: string,
+    channel: DeliveryChannel,
+    options?: { type?: string; now?: number },
+  ): ChannelDeliveryBeginResult {
+    if (options?.type) {
+      const category = TYPE_CATEGORY[options.type] ?? 'bond_updates';
+      const mandatory = (MANDATORY_NOTIFICATION_CATEGORIES as readonly string[]).includes(category);
+      const allowed =
+        mandatory || this.getPreferences(userId)[category as OptionalNotificationCategory];
+      if (!allowed) {
+        return { suppressedByPreference: true, duplicate: false, receipt: null };
+      }
+    }
+
+    const result: BeginResult = this.deliveryLedger.begin(userId, eventId, channel, options?.now);
+    if (!result.duplicate) {
+      this.persistDeliveryReceipt(result.receipt);
+    }
+    return {
+      suppressedByPreference: false,
+      duplicate: result.duplicate,
+      receipt: result.receipt,
+    };
+  }
+
+  /** Idempotently confirm a channel delivery with the downstream provider receipt id (#718). */
+  confirmChannelDelivery(
+    userId: string,
+    eventId: string,
+    channel: DeliveryChannel,
+    providerReceiptId: string,
+    now?: number,
+  ): DeliveryReceipt {
+    const key = deliveryKey(userId, eventId, channel);
+    const receipt = this.deliveryLedger.confirm(key, providerReceiptId, now);
+    this.persistDeliveryReceipt(receipt);
+    return receipt;
+  }
+
+  /** Record a channel delivery attempt failure (transitions to failed or dead_lettered) (#718). */
+  failChannelDelivery(
+    userId: string,
+    eventId: string,
+    channel: DeliveryChannel,
+    error: string,
+    now?: number,
+  ): DeliveryReceipt {
+    const key = deliveryKey(userId, eventId, channel);
+    const receipt = this.deliveryLedger.fail(key, error, now);
+    this.persistDeliveryReceipt(receipt);
+    return receipt;
+  }
+
+  /** Admin-only recovery path: requeue a dead-lettered delivery for one more retry (#718). */
+  requeueDeadLetterDelivery(
+    userId: string,
+    eventId: string,
+    channel: DeliveryChannel,
+    actor: DeliveryReceiptActor,
+    reason: string,
+    now?: number,
+  ): DeliveryReceipt {
+    const key = deliveryKey(userId, eventId, channel);
+    const receipt = this.deliveryLedger.requeueDeadLetter(key, actor, reason, now);
+    this.persistDeliveryReceipt(receipt);
+    return receipt;
+  }
+
+  /** O(K_u) receipt listing restricted to the recipient or an admin (#718). */
+  getDeliveryReceipts(userId: string, actor: DeliveryReceiptActor): DeliveryReceipt[] {
+    return this.deliveryLedger.list(userId, actor);
+  }
+
+  /** O(1) receipt fetch restricted to the recipient or an admin (#718). */
+  getDeliveryReceipt(
+    userId: string,
+    eventId: string,
+    channel: DeliveryChannel,
+    actor: DeliveryReceiptActor,
+  ): DeliveryReceipt {
+    return this.deliveryLedger.getForActor(deliveryKey(userId, eventId, channel), actor);
+  }
+
+  /** O(K_u) delivery receipt status summary restricted to recipient or admin (#718). */
+  getDeliveryReceiptSummary(
+    userId: string,
+    actor: DeliveryReceiptActor,
+  ): DeliveryReceiptSummary {
+    return this.deliveryLedger.summarize(userId, actor);
+  }
+
+  private persistDeliveryReceipt(receipt: DeliveryReceipt): void {
+    if (!this.pool) return;
+    void this.pool
+      .query(
+        `INSERT INTO notification_delivery_receipts
+           (delivery_key, user_id, event_id, channel, status, provider_receipt_id,
+            delivered_at, next_retry_at, attempts, requeue_history, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+         ON CONFLICT (delivery_key) DO UPDATE SET
+           status = EXCLUDED.status,
+           provider_receipt_id = EXCLUDED.provider_receipt_id,
+           delivered_at = EXCLUDED.delivered_at,
+           next_retry_at = EXCLUDED.next_retry_at,
+           attempts = EXCLUDED.attempts,
+           requeue_history = EXCLUDED.requeue_history,
+           updated_at = now()`,
+        [
+          receipt.key,
+          receipt.userId,
+          receipt.eventId,
+          receipt.channel,
+          receipt.status,
+          receipt.providerReceiptId ?? null,
+          receipt.deliveredAt ?? null,
+          receipt.nextRetryAt ?? null,
+          JSON.stringify(receipt.attempts),
+          receipt.requeueHistory ? JSON.stringify(receipt.requeueHistory) : null,
+        ],
+      )
+      .catch((error) =>
+        this.logger.error('Notification delivery receipt write failed', error),
+      );
   }
 
   getNotifications(userId: string, query: NotificationQuery = {}): Notification[] {

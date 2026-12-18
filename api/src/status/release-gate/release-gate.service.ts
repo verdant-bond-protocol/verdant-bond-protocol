@@ -1,20 +1,39 @@
-import { Injectable, Logger, BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { ConfigService } from '../../config/config.service';
 import { ContractService } from '../../stellar/contract.service';
+import { ContractException } from '../../stellar/contract-errors';
+import { MigrationSafetyService } from '../../migrations/migration-safety.service';
+import { ReleaseReadinessReport } from '../../migrations/release-readiness';
+import { StatusService } from '../status.service';
 import { scValToNative } from '@stellar/stellar-sdk';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
+  canManageReleaseGate,
   ContractCompatibilityReport,
   ContractTarget,
   InterfaceCheckResult,
+  ReleaseGateActor,
   ReleaseGateBypassInfo,
   ReleaseGateEvaluation,
   ReleaseGateStatus,
+  ReleaseReadinessCheck,
+  ReleaseReadinessDecision,
+  ReleaseReadinessGateOptions,
+  ReleaseReadinessGateReport,
+  ReleaseReadinessHistoryEntry,
+  ReleaseReadinessRollbackStep,
   StorageFixtureValidationResult,
   SUPPORTED_API_SCHEMA_VERSION,
   SUPPORTED_CONTRACT_SCHEMA_VERSION,
 } from './release-gate.interface';
+
+const MAX_RPC_RETRIES = 5;
+const MAX_BYPASS_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours cap
+const MAX_READINESS_HISTORY = 100;
+const TRANSIENT_RPC_ERROR_PATTERN =
+  /(timeout|timed out|econnrefused|econnreset|etimedout|connection refused|network|socket|temporarily unavailable|429|502|503|504)/i;
 
 const EXPECTED_CONTRACT_CALLABLES: Record<ContractTarget, Array<{ method: string; expectedArgs: number }>> = {
   'bond-issuer': [
@@ -67,11 +86,303 @@ export class ReleaseGateService {
   private cachedEvaluation: ReleaseGateEvaluation | null = null;
   private lastEvaluationTime: number = 0;
   private readonly CACHE_TTL_MS = 10_000;
+  private readonly readinessHistory: ReleaseReadinessHistoryEntry[] = [];
 
   constructor(
     private readonly configService: ConfigService,
     private readonly contractService: ContractService,
+    @Optional() private readonly migrationSafety?: MigrationSafetyService,
+    @Optional() private readonly statusService?: StatusService,
   ) {}
+
+  /**
+   * Authorized wrapper around `setBypass` enforcing service-level RBAC and
+   * bounded bypass expiration (#737).
+   */
+  setBypassAuthorized(
+    actor: ReleaseGateActor | undefined,
+    enable: boolean,
+    reason: string,
+    expiresAt?: string,
+  ): ReleaseGateBypassInfo {
+    if (!canManageReleaseGate(actor)) {
+      throw new ForbiddenException(
+        'Maintainer or manage_incidents permission required to modify release gate bypass',
+      );
+    }
+    if (enable && expiresAt !== undefined) {
+      const parsed = Date.parse(expiresAt);
+      const now = Date.now();
+      if (!Number.isFinite(parsed) || parsed <= now) {
+        throw new BadRequestException('expiresAt must be a valid future ISO-8601 timestamp');
+      }
+      if (parsed - now > MAX_BYPASS_TTL_MS) {
+        throw new BadRequestException(
+          `Release gate bypass duration cannot exceed ${MAX_BYPASS_TTL_MS / 3_600_000} hours`,
+        );
+      }
+    }
+    return this.setBypass(enable, reason, actor?.walletAddress ?? '', expiresAt);
+  }
+
+  /**
+   * Read bounded audit history of recent release readiness evaluations (#737).
+   * Time Complexity: O(H) where H <= 100.
+   */
+  getReadinessHistory(actor?: ReleaseGateActor): ReleaseReadinessHistoryEntry[] {
+    if (!canManageReleaseGate(actor)) {
+      throw new ForbiddenException(
+        'Maintainer or manage_incidents permission required to view release gate history',
+      );
+    }
+    return [...this.readinessHistory].reverse().map((entry) => ({ ...entry }));
+  }
+
+  /**
+   * Unified Release Readiness Gate evaluation (#737).
+   * Aggregates:
+   *  1. Soroban contract schema & callable checks (with bounded retry on transient RPC errors)
+   *  2. On-chain contract migration window checks (`coupon-engine` and `dex-router`)
+   *  3. Storage key fixture verification (`storage_keys.json`)
+   *  4. Database/storage migration readiness & reverse-order rollback plan
+   *  5. Protocol pause & dependency operational status
+   *
+   * Time Complexity: O(C * R + K + M) where C = 7 contracts, R <= 5 retries,
+   *   K = storage fixture keys, M = release migrations.
+   * Space Complexity: O(C + K + M + H) with H <= 100 bounded history.
+   */
+  async evaluateReadinessGate(
+    options: ReleaseReadinessGateOptions = {},
+    actor?: ReleaseGateActor,
+  ): Promise<ReleaseReadinessGateReport> {
+    if (options.requireAuth || actor !== undefined) {
+      if (!canManageReleaseGate(actor)) {
+        throw new ForbiddenException(
+          'Maintainer or manage_incidents permission required for release readiness gate evaluation',
+        );
+      }
+    }
+
+    const maxRpcRetries = options.maxRpcRetries ?? 2;
+    if (!Number.isInteger(maxRpcRetries) || maxRpcRetries < 0 || maxRpcRetries > MAX_RPC_RETRIES) {
+      throw new BadRequestException(
+        `maxRpcRetries must be an integer between 0 and ${MAX_RPC_RETRIES}`,
+      );
+    }
+    const retryDelayMs = options.retryDelayMs ?? 0;
+    if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+      throw new BadRequestException('retryDelayMs must be a non-negative number');
+    }
+
+    const checks: ReleaseReadinessCheck[] = [];
+    const rollbackPlan: ReleaseReadinessRollbackStep[] = [];
+
+    // 1. Contract schema, callable surface, migration windows & storage fixtures
+    const evalStart = Date.now();
+    const attemptTracker = new Map<ContractTarget, number>();
+    const contractEvaluation = await this.evaluateReleaseGateInternal(
+      options.forceRefresh ?? true,
+      maxRpcRetries,
+      retryDelayMs,
+      attemptTracker,
+    );
+    const evalDuration = Date.now() - evalStart;
+
+    for (const [target, report] of Object.entries(contractEvaluation.contracts) as Array<
+      [ContractTarget, ContractCompatibilityReport]
+    >) {
+      const attempts = attemptTracker.get(target) ?? 1;
+      const passed = report.status === 'COMPATIBLE';
+      checks.push({
+        id: `contract:${target}`,
+        category: 'contract_schema',
+        status: passed ? 'PASS' : 'FAIL',
+        blocking: true,
+        attempts,
+        durationMs: evalDuration,
+        detail: passed
+          ? `Contract [${target}] schema v${report.deployedSchemaVersion} verified (${report.interfaceChecks.length} callables)`
+          : report.violations.join('; ') ||
+            (report.migrationWindowActive
+              ? `Contract [${target}] has an active migration window`
+              : `Contract [${target}] status is ${report.status}`),
+        remediation: passed
+          ? undefined
+          : report.migrationWindowActive
+            ? `Finalize or rollback migration window on [${target}] before releasing`
+            : `Verify contract deployment or revert [${target}] WASM to schema v${report.expectedSchemaVersion}`,
+      });
+    }
+
+    // 2. Storage fixtures check
+    const storagePassed = contractEvaluation.storageValidation.verified;
+    checks.push({
+      id: 'storage:fixtures',
+      category: 'storage_fixtures',
+      status: storagePassed ? 'PASS' : 'FAIL',
+      blocking: true,
+      attempts: 1,
+      durationMs: 0,
+      detail: storagePassed
+        ? `Storage key fixtures verified (${contractEvaluation.storageValidation.fixtureCount} entries)`
+        : contractEvaluation.storageValidation.mismatches.join('; '),
+      remediation: storagePassed
+        ? undefined
+        : 'Re-align contracts/tests/fixtures/storage_keys.json with contract storage DataKey definitions',
+    });
+
+    // 3. Migration readiness & reverse rollback plan
+    let migrationReadiness: ReleaseReadinessReport | undefined;
+    if (this.migrationSafety) {
+      const migStart = Date.now();
+      migrationReadiness = this.migrationSafety.evaluateReleaseReadiness(
+        options.releaseMigrationIds,
+        { maxDryRunAgeMs: options.maxDryRunAgeMs },
+      );
+      const migPassed = migrationReadiness.status === 'READY';
+      checks.push({
+        id: 'migrations:readiness',
+        category: 'migration_readiness',
+        status: migPassed ? 'PASS' : 'FAIL',
+        blocking: true,
+        attempts: 1,
+        durationMs: Date.now() - migStart,
+        detail: migPassed
+          ? `All ${migrationReadiness.migrations.length} release migrations passed dry-run, post-check, and rollback checks`
+          : `Blocked by migrations: ${migrationReadiness.blockers.join(', ')}`,
+        remediation: migPassed
+          ? undefined
+          : 'Run fresh dry-runs, resolve failed applies, and document rollback steps for blocking migrations',
+      });
+    } else {
+      checks.push({
+        id: 'migrations:readiness',
+        category: 'migration_readiness',
+        status: 'SKIPPED',
+        blocking: false,
+        attempts: 1,
+        durationMs: 0,
+        detail: 'MigrationSafetyService not wired in standalone execution mode',
+      });
+    }
+
+    // 4. Protocol pause & runtime dependency health
+    if (this.statusService) {
+      const statusStart = Date.now();
+      try {
+        const publicStatus = await this.statusService.getPublicStatus();
+        const isPaused = publicStatus.overallStatus === 'paused';
+        const isDegradedOrIncident =
+          publicStatus.overallStatus === 'degraded' || publicStatus.overallStatus === 'incident';
+        checks.push({
+          id: 'protocol:operational-state',
+          category: 'protocol_state',
+          status: isPaused ? 'FAIL' : isDegradedOrIncident ? 'WARN' : 'PASS',
+          blocking: isPaused,
+          attempts: 1,
+          durationMs: Date.now() - statusStart,
+          detail: `Protocol status is ${publicStatus.overallStatus} (${publicStatus.incidents.length} active incidents)`,
+          remediation: isPaused
+            ? 'Resume protocol operations or investigate active emergency pause before releasing'
+            : undefined,
+        });
+      } catch (err: any) {
+        checks.push({
+          id: 'protocol:operational-state',
+          category: 'protocol_state',
+          status: 'FAIL',
+          blocking: true,
+          attempts: 1,
+          durationMs: Date.now() - statusStart,
+          detail: `Failed to evaluate protocol operational state: ${err?.message ?? String(err)}`,
+          remediation: 'Verify Redis and Oracle incident repository connectivity and retry',
+        });
+      }
+    }
+
+    // Build unified rollback plan: contract rollbacks + migration reverse-order steps
+    for (const rec of contractEvaluation.rollbackRecommendations) {
+      rollbackPlan.push({
+        order: rollbackPlan.length + 1,
+        target: 'contract',
+        action: rec,
+      });
+    }
+    if (migrationReadiness) {
+      for (const step of migrationReadiness.rollbackPlan) {
+        rollbackPlan.push({
+          order: rollbackPlan.length + 1,
+          target: `migration:${step.migrationId}`,
+          action: step.rollback,
+        });
+      }
+    }
+
+    const blockingFailures = checks.filter((check) => check.blocking && check.status === 'FAIL');
+    const warnings = checks.filter((check) => check.status === 'WARN');
+    const bypass = this.getBypassInfo();
+
+    let decision: ReleaseReadinessDecision = 'GO';
+    let gateStatus: ReleaseGateStatus = contractEvaluation.gateStatus;
+
+    if (blockingFailures.length > 0) {
+      if (bypass.bypassed) {
+        decision = 'GO_WITH_BYPASS';
+        gateStatus = ReleaseGateStatus.BYPASSED;
+      } else {
+        decision = 'NO_GO';
+        if (gateStatus === ReleaseGateStatus.COMPATIBLE) {
+          gateStatus = ReleaseGateStatus.INCOMPATIBLE;
+        }
+      }
+    }
+
+    const evaluatedAt = new Date().toISOString();
+    const auditDigest = createHash('sha256')
+      .update(
+        JSON.stringify({
+          decision,
+          gateStatus,
+          bypassed: bypass.bypassed,
+          checks: checks.map((c) => ({
+            id: c.id,
+            category: c.category,
+            status: c.status,
+            blocking: c.blocking,
+          })),
+        }),
+      )
+      .digest('hex');
+
+    const historyEntry: ReleaseReadinessHistoryEntry = {
+      evaluatedAt,
+      decision,
+      gateStatus,
+      blockingCount: blockingFailures.length,
+      warningCount: warnings.length,
+      bypassed: bypass.bypassed,
+      actorAddress: actor?.walletAddress,
+      auditDigest,
+    };
+    this.readinessHistory.push(historyEntry);
+    if (this.readinessHistory.length > MAX_READINESS_HISTORY) {
+      this.readinessHistory.shift();
+    }
+
+    return {
+      decision,
+      gateStatus,
+      evaluatedAt,
+      checks,
+      blockingFailures,
+      warnings,
+      contractEvaluation,
+      migrationReadiness,
+      rollbackPlan,
+      bypass: bypass.bypassed ? { ...bypass } : undefined,
+      auditDigest,
+    };
+  }
 
   /**
    * Set or clear administrative release gate bypass.
@@ -127,6 +438,15 @@ export class ReleaseGateService {
    * Evaluates compatibility across all registered contracts, interfaces, and storage keys.
    */
   async evaluateReleaseGate(forceRefresh = false): Promise<ReleaseGateEvaluation> {
+    return this.evaluateReleaseGateInternal(forceRefresh, 0, 0);
+  }
+
+  private async evaluateReleaseGateInternal(
+    forceRefresh: boolean,
+    maxRpcRetries: number,
+    retryDelayMs: number,
+    attemptTracker?: Map<ContractTarget, number>,
+  ): Promise<ReleaseGateEvaluation> {
     const now = Date.now();
     if (!forceRefresh && this.cachedEvaluation && now - this.lastEvaluationTime < this.CACHE_TTL_MS) {
       return this.cachedEvaluation;
@@ -148,7 +468,12 @@ export class ReleaseGateService {
     ];
 
     for (const target of contractTargets) {
-      const report = await this.evaluateContract(target);
+      const report = await this.evaluateContract(
+        target,
+        maxRpcRetries,
+        retryDelayMs,
+        attemptTracker,
+      );
       contracts[target] = report;
 
       if (report.violations.length > 0) {
@@ -208,7 +533,42 @@ export class ReleaseGateService {
     return evaluation;
   }
 
-  private async evaluateContract(target: ContractTarget): Promise<ContractCompatibilityReport> {
+  private async simulateCallWithRetry(
+    params: { contractAddress: string; method: string; args: any[] },
+    maxRetries: number,
+    retryDelayMs: number,
+  ): Promise<{ result: any; attempts: number }> {
+    let attempts = 0;
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      attempts = attempt + 1;
+      try {
+        const result = await this.contractService.simulateCall(params);
+        return { result, attempts };
+      } catch (err) {
+        lastError = err;
+        const message = err instanceof Error ? err.message : String(err);
+        if (
+          err instanceof ContractException ||
+          attempt >= maxRetries ||
+          !TRANSIENT_RPC_ERROR_PATTERN.test(message)
+        ) {
+          throw Object.assign(err instanceof Error ? err : new Error(message), { attempts });
+        }
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
+      }
+    }
+    throw lastError;
+  }
+
+  private async evaluateContract(
+    target: ContractTarget,
+    maxRpcRetries = 0,
+    retryDelayMs = 0,
+    attemptTracker?: Map<ContractTarget, number>,
+  ): Promise<ContractCompatibilityReport> {
     const address = this.getContractAddress(target);
     const expectedSchemaVersion = SUPPORTED_CONTRACT_SCHEMA_VERSION;
     const violations: string[] = [];
@@ -220,6 +580,7 @@ export class ReleaseGateService {
     let migrationWindowActive = false;
 
     if (!address || address.trim() === '') {
+      attemptTracker?.set(target, 1);
       violations.push(`Configuration error: address for contract [${target}] is not defined.`);
       return {
         contract: target,
@@ -235,13 +596,18 @@ export class ReleaseGateService {
       };
     }
 
-    // 1. Check schema_version callable
+    // 1. Check schema_version callable (with bounded retry for transient RPC faults)
     try {
-      const rawResult = await this.contractService.simulateCall({
-        contractAddress: address,
-        method: 'schema_version',
-        args: [],
-      });
+      const { result: rawResult, attempts } = await this.simulateCallWithRetry(
+        {
+          contractAddress: address,
+          method: 'schema_version',
+          args: [],
+        },
+        maxRpcRetries,
+        retryDelayMs,
+      );
+      attemptTracker?.set(target, attempts);
       deployedSchemaVersion = Number(scValToNative(rawResult));
       isVersionCompatible = deployedSchemaVersion === expectedSchemaVersion;
       if (!isVersionCompatible) {
@@ -250,6 +616,7 @@ export class ReleaseGateService {
         );
       }
     } catch (err: any) {
+      attemptTracker?.set(target, err?.attempts ?? 1);
       // In local dev/mocking, if contract call fails, flag violation
       violations.push(
         `Failed to query schema_version on contract [${target}] (${address}): ${err?.message || 'Contract simulation failed'}`,
@@ -277,7 +644,7 @@ export class ReleaseGateService {
       });
     }
 
-    // 3. Check migration window state (especially for coupon-engine and dex-router)
+    // 3. Check migration window state (coupon-engine exposes get_migration_window)
     if (target === 'coupon-engine') {
       try {
         const rawMigration = await this.contractService.simulateCall({
