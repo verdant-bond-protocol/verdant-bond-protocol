@@ -3,6 +3,7 @@ import { FailuresModule } from '../failures/failures.module';
 import { StatusModule } from '../status/status.module';
 import { PermissionDiffService } from '../auth/permission-diff.service';
 import { WorkflowResilienceService } from './workflow-resilience.service';
+import { DependencyFallbackService } from './dependency-fallback.service';
 
 /**
  * A single cohesive slice over the existing Failures, Status and RBAC
@@ -11,7 +12,7 @@ import { WorkflowResilienceService } from './workflow-resilience.service';
  */
 @Module({
   imports: [FailuresModule, StatusModule],
-  providers: [WorkflowResilienceService, PermissionDiffService],
-  exports: [WorkflowResilienceService],
+  providers: [WorkflowResilienceService, PermissionDiffService, DependencyFallbackService],
+  exports: [WorkflowResilienceService, DependencyFallbackService],
 })
 export class ResilienceModule {}
