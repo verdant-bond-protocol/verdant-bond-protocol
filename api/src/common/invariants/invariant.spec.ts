@@ -37,8 +37,10 @@ import {
   accessControlInvariants,
   dataIntegrityInvariants,
   runAllInvariants,
+  evaluateBalanceAndOwnershipSuite,
   InvariantResult,
 } from './domain-invariants';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { BondStatusEnum, BondMaturityStatusEnum, CreditTypeEnum } from '../../bonds/interfaces/bond.interface';
 
 jest.mock('@redis/client', () => {
@@ -401,6 +403,150 @@ describe('Domain Invariant Test Suite (#262)', () => {
       const results = await runAllInvariants(checks);
       const failed = results.filter((r) => !r.passed);
       expect(failed).toHaveLength(3);
+    });
+  });
+
+  describe('Balance & ownership invariant checks (#704)', () => {
+    const validKeyA = Keypair.random().publicKey();
+    const validKeyB = Keypair.random().publicKey();
+    const adminKey = Keypair.random().publicKey();
+    const validContract = StrKey.encodeContract(Buffer.alloc(32, 7));
+    const validMuxed = StrKey.encodeMed25519PublicKey(Buffer.alloc(40, 3));
+
+    it('INV-012: validates real SEP-23 Ed25519 public keys, Soroban contract IDs, and muxed accounts', async () => {
+      expect((await ownershipInvariants.holderAddressStrKeyIsValid(validKeyA)).passed).toBe(true);
+      expect((await ownershipInvariants.holderAddressStrKeyIsValid(validContract, false)).passed).toBe(false);
+      expect((await ownershipInvariants.holderAddressStrKeyIsValid(validContract, true)).passed).toBe(true);
+      expect((await ownershipInvariants.holderAddressStrKeyIsValid(validMuxed, false, false)).passed).toBe(false);
+      expect((await ownershipInvariants.holderAddressStrKeyIsValid(validMuxed, false, true)).passed).toBe(true);
+
+      // Corrupted checksum (56 chars starting with G, but bad CRC16)
+      const badChecksum = validKeyA.slice(0, -1) + (validKeyA.endsWith('A') ? 'B' : 'A');
+      const res = await ownershipInvariants.holderAddressStrKeyIsValid(badChecksum);
+      expect(res.passed).toBe(false);
+      expect(res.code).toBe('INV-012');
+    });
+
+    it('INV-013: verifies exact BigInt conservation across transitions and catches drift', async () => {
+      // Normal transfer (zero-sum)
+      const transferOk = await ownershipInvariants.balancesConservedAcrossTransition(
+        { [validKeyA]: '1000000000000000000', [validKeyB]: '500' },
+        { [validKeyA]: '999999999999999900', [validKeyB]: '600' },
+        '0',
+      );
+      expect(transferOk.passed).toBe(true);
+
+      // Subscription (+250 minted)
+      const mintOk = await ownershipInvariants.balancesConservedAcrossTransition(
+        { [validKeyA]: '100' },
+        { [validKeyA]: '100', [validKeyB]: '250' },
+        '250',
+      );
+      expect(mintOk.passed).toBe(true);
+
+      // Failure: silent token creation (+1 drift)
+      const drift = await ownershipInvariants.balancesConservedAcrossTransition(
+        { [validKeyA]: '100' },
+        { [validKeyA]: '101' },
+        '0',
+      );
+      expect(drift.passed).toBe(false);
+      expect(drift.code).toBe('INV-013');
+
+      // Failure: negative or non-integer string
+      expect(
+        (await ownershipInvariants.balancesConservedAcrossTransition({ [validKeyA]: '-1' }, { [validKeyA]: '0' })).passed,
+      ).toBe(false);
+      expect(
+        (await ownershipInvariants.balancesConservedAcrossTransition({ [validKeyA]: '10.5' }, { [validKeyA]: '10.5' })).passed,
+      ).toBe(false);
+    });
+
+    it('INV-014: enforces unique canonical ownership and owner/admin authorization', async () => {
+      const owners = [
+        { resourceId: 'bond:1', ownerAddress: validKeyA },
+        { resourceId: 'bond:2', ownerAddress: validKeyB },
+      ];
+
+      // Owner authorized
+      expect((await ownershipInvariants.ownershipUniqueAndAuthorized(owners, 'bond:1', validKeyA, adminKey)).passed).toBe(true);
+      // Admin authorized
+      expect((await ownershipInvariants.ownershipUniqueAndAuthorized(owners, 'bond:1', adminKey, adminKey)).passed).toBe(true);
+      // Unauthorized third party rejected
+      const unauth = await ownershipInvariants.ownershipUniqueAndAuthorized(owners, 'bond:1', validKeyB, adminKey);
+      expect(unauth.passed).toBe(false);
+      expect(unauth.code).toBe('INV-014');
+
+      // Conflicting duplicate owners rejected
+      const dup = await ownershipInvariants.ownershipUniqueAndAuthorized(
+        [...owners, { resourceId: 'bond:1', ownerAddress: validKeyB }],
+        'bond:1',
+        validKeyA,
+      );
+      expect(dup.passed).toBe(false);
+      expect(dup.message).toContain('Duplicate ownership');
+    });
+
+    it('INV-015 & INV-016: rejects duplicate/zero holders and escrow exceeding balance', async () => {
+      expect(
+        (await ownershipInvariants.noDuplicateOrZeroHolders([
+          { address: validKeyA, balance: '100' },
+          { address: validKeyB, balance: '50' },
+        ])).passed,
+      ).toBe(true);
+
+      expect(
+        (await ownershipInvariants.noDuplicateOrZeroHolders([
+          { address: validKeyA, balance: '100' },
+          { address: validKeyA, balance: '50' },
+        ])).passed,
+      ).toBe(false);
+
+      expect(
+        (await ownershipInvariants.noDuplicateOrZeroHolders([{ address: validKeyA, balance: '0' }])).passed,
+      ).toBe(false);
+
+      expect((await ownershipInvariants.escrowDoesNotExceedHolderBalance(validKeyA, '100', '100')).passed).toBe(true);
+      expect((await ownershipInvariants.escrowDoesNotExceedHolderBalance(validKeyA, '100', '101')).passed).toBe(false);
+      expect((await ownershipInvariants.escrowDoesNotExceedHolderBalance(validKeyA, '100', '-1')).passed).toBe(false);
+    });
+
+    it('evaluateBalanceAndOwnershipSuite: runs single-pass validation across all balance & ownership rules', async () => {
+      const okReport = await evaluateBalanceAndOwnershipSuite({
+        bondId: 42,
+        totalSupply: '1000',
+        totalSubscribed: '600',
+        holders: [
+          { address: validKeyA, balance: '400', escrowed: '100' },
+          { address: validKeyB, balance: '200', escrowed: '0' },
+        ],
+        resourceOwners: [{ resourceId: 'bond:42', ownerAddress: validKeyA }],
+        actorAddress: validKeyA,
+        adminAddress: adminKey,
+        strictStrKey: true,
+      });
+
+      expect(okReport.ok).toBe(true);
+      expect(okReport.violations).toHaveLength(0);
+      expect(okReport.computedTotalSubscribed).toBe('600');
+
+      const badReport = await evaluateBalanceAndOwnershipSuite({
+        bondId: 42,
+        totalSupply: '500',
+        totalSubscribed: '600',
+        holders: [
+          { address: validKeyA, balance: '400', escrowed: '450' },
+          { address: validKeyA, balance: '100' },
+        ],
+        resourceOwners: [{ resourceId: 'bond:42', ownerAddress: validKeyA }],
+        actorAddress: validKeyB,
+        adminAddress: adminKey,
+        strictStrKey: true,
+      });
+
+      expect(badReport.ok).toBe(false);
+      const codes = new Set(badReport.violations.map((v) => v.code));
+      expect(codes).toEqual(new Set(['INV-001', 'INV-005', 'INV-014', 'INV-015', 'INV-016']));
     });
   });
 });
