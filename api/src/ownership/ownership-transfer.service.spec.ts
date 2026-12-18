@@ -94,3 +94,37 @@ describe('OwnershipTransferService (#542)', () => {
     expect(svc.getOwner('bond:104')).toBe('alice');
   });
 });
+
+  it('supports explicit expiry inspection and deterministic mixed-status listing', () => {
+    let clock = 1_700_000_000_000;
+    const svc = new OwnershipTransferService(() => clock);
+    svc.registerResource('asset', 'owner');
+
+    const a = svc.initiate({ resourceId: 'asset', actorId: 'owner', toOwnerId: 'new-owner', ttlMs: 1000 });
+    clock += 2000;
+    const expired = svc.get(a.id);
+    expect(expired.status).toBe('EXPIRED');
+    expect(svc.expire(a.id).status).toBe('EXPIRED');
+
+    clock += 1;
+    const b = svc.initiate({ resourceId: 'asset', actorId: 'owner', toOwnerId: 'new-owner' });
+    svc.cancel(b.id, 'owner');
+    clock += 1;
+    const c = svc.initiate({ resourceId: 'asset', actorId: 'owner', toOwnerId: 'new-owner' });
+
+    const listed = svc.listForResource('asset');
+    expect(listed.map((t) => t.id)).toEqual([c.id, b.id, a.id]);
+    expect(listed.map((t) => t.status)).toEqual(['PENDING', 'CANCELLED', 'EXPIRED']);
+  });
+
+  it('records expiry on late accept attempts and rejects unknown ids', () => {
+    let clock = 1_700_000_000_000;
+    const svc = new OwnershipTransferService(() => clock);
+    svc.registerResource('asset', 'owner');
+    const tr = svc.initiate({ resourceId: 'asset', actorId: 'owner', toOwnerId: 'new-owner', ttlMs: 1000 });
+    clock += 2000;
+    expect(() => svc.accept(tr.id, 'new-owner')).toThrow(OwnershipTransferError);
+    expect(svc.getAuditHistory('asset').map((e) => e.action)).toEqual(['INITIATED', 'EXPIRED']);
+    expect(() => svc.get('missing')).toThrow(OwnershipTransferError);
+  });
+});

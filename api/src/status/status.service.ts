@@ -25,6 +25,19 @@ import {
   redactSecretsFromText,
   redactSecretsDeep,
 } from './status-safeguards';
+import { sortRecords } from '../common/utils/sort-records.util';
+
+const INCIDENT_STATUS_PRIORITY: Record<string, number> = {
+  investigating: 0,
+  monitoring: 1,
+  resolved: 2,
+};
+
+const MAINTENANCE_STATUS_PRIORITY: Record<string, number> = {
+  in_progress: 0,
+  scheduled: 1,
+  completed: 2,
+};
 
 export { redactSecretsFromText, redactSecretsDeep };
 
@@ -124,10 +137,11 @@ export class StatusService {
     opts: { includeArchived?: boolean; now?: number } = {},
   ): Array<MaintenanceWindowRecord & { status: MaintenanceWindowStatus }> {
     const now = opts.now ?? Date.now();
-    return includeArchived([...this.maintenanceWindows.values()], opts.includeArchived === true).map((record) => ({
+    const records = includeArchived([...this.maintenanceWindows.values()], opts.includeArchived === true).map((record) => ({
       ...record,
       status: this.maintenanceStatus(record, now),
     }));
+    return sortRecords(records, MAINTENANCE_STATUS_PRIORITY);
   }
 
   private maintenanceStatus(record: MaintenanceWindowRecord, now: number): MaintenanceWindowStatus {
@@ -177,7 +191,15 @@ export class StatusService {
     try {
       const active = await this.oracleIncidents.findMany(1, 50, OracleIncidentStatus.Active);
       const acknowledged = await this.oracleIncidents.findMany(1, 50, OracleIncidentStatus.Acknowledged);
-      incidents = [...active.data, ...acknowledged.data].map((incident) => this.toPublicIncident(incident));
+      const sorted = sortRecords(
+        [...active.data, ...acknowledged.data],
+        {
+          [OracleIncidentStatus.Active]: 0,
+          [OracleIncidentStatus.Acknowledged]: 1,
+          [OracleIncidentStatus.Resolved]: 2,
+        },
+      );
+      incidents = sorted.map((incident) => this.toPublicIncident(incident));
     } catch (error) {
       this.logger.warn(`Could not read oracle incidents for status feed: ${error instanceof Error ? error.message : String(error)}`);
       baseComponents.push({
@@ -187,9 +209,13 @@ export class StatusService {
       });
     }
 
-    const maintenanceWindows = visibleOnly([...this.maintenanceWindows.values()]).map((record) =>
-      this.toPublicMaintenanceWindow(record, now),
-    );
+    const maintenanceWindows = sortRecords(
+      visibleOnly([...this.maintenanceWindows.values()]).map((record) => ({
+        ...record,
+        status: this.maintenanceStatus(record, now),
+      })),
+      MAINTENANCE_STATUS_PRIORITY,
+    ).map(({ status: _status, ...record }) => this.toPublicMaintenanceWindow(record, now));
 
     return this.safeguards.buildPublicReport({
       now,

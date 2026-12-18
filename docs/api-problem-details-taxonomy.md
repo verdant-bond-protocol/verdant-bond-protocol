@@ -66,6 +66,9 @@ Field guarantees:
 | `COUPON_ALREADY_CLAIMED` | 409 | no | Coupon period already claimed. | No action needed. |
 | `OWNERSHIP_TRANSFER_PENDING` | 409 | no | A transfer proposal is already pending. | Cancel or complete it first. |
 | `OWNERSHIP_TRANSFER_EXPIRED` | 400 | no | Acceptance window elapsed. | Initiate a fresh proposal. |
+| `OWNERSHIP_TRANSFER_NOT_FOUND` | 404 | no | Transfer proposal not found. | Check transfer ID/resource and retry or initiate a new transfer. |
+| `OWNERSHIP_TRANSFER_UNAUTHORIZED` | 403 | no | Actor cannot perform this transfer action. | Use owner for initiate/cancel/retry; nominee for accept. |
+| `OWNERSHIP_TRANSFER_INVALID` | 400 | no | Transfer request is invalid. | Correct fields (nominee/TTL) and resubmit. |
 | `RECEIPT_PENDING` | 503 | yes | Governance action applied; signed receipt not yet issued (#632). | Retry with the same `Idempotency-Key`. |
 | `PRICE_IMPACT_EXCEEDED` | 400 | no | Secondary-market trade breaches the tier or caller price-impact limit (#638). | Use `context.suggestedMaxAmount` / `context.bestOrderId`, or loosen `maxPriceImpactBps`. |
 | `QUOTE_EXPIRED` | 410 | no | Conversion quote TTL elapsed before consumption (#620). | Request a fresh conversion quote. |
