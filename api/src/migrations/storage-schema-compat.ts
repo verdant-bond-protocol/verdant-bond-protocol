@@ -136,10 +136,15 @@ export interface StorageCompatReport {
   warnings: Finding[];
 }
 
+const IN_FLIGHT_STATE_KEY_SETS: Readonly<Record<string, ReadonlySet<string>>> = Object.fromEntries(
+  Object.entries(IN_FLIGHT_STATE_KEYS).map(([contract, keys]) => [contract, new Set(keys)]),
+);
+
 const family = (key: string) => key.split('(')[0];
 const isKeyed = (key: string) => key.includes('(');
 const isInFlight = (contract: string, key: string) =>
-  (IN_FLIGHT_STATE_KEYS[contract] ?? []).includes(family(key));
+  IN_FLIGHT_STATE_KEY_SETS[contract]?.has(family(key)) ?? false;
+const stepLookupKey = (contract: string, key: string) => `${contract}::${key}`;
 
 export function diffFixtures(baseline: StorageFixture, candidate: StorageFixture): KeyChange[] {
   const changes: KeyChange[] = [];
@@ -163,9 +168,17 @@ export function checkStorageMigrationCompatibility(input: StorageCompatInputs): 
   const changes = diffFixtures(input.baseline, input.candidate);
   const breaking = changes.filter((c) => c.kind !== 'added');
 
+  // Index changes per contract in a single O(K) pass instead of filtering per contract.
+  const changesByContract = new Map<string, KeyChange[]>();
+  for (const change of changes) {
+    const list = changesByContract.get(change.contract);
+    if (list) list.push(change);
+    else changesByContract.set(change.contract, [change]);
+  }
+
   const classification: Record<string, Classification> = {};
   for (const contract of [...new Set([...Object.keys(input.baseline), ...Object.keys(input.candidate)])].sort()) {
-    const mine = changes.filter((c) => c.contract === contract);
+    const mine = changesByContract.get(contract) ?? [];
     classification[contract] = mine.length === 0
       ? 'identical'
       : mine.some((c) => c.kind !== 'added') ? 'breaking' : 'additive';
@@ -236,9 +249,18 @@ export function checkStorageMigrationCompatibility(input: StorageCompatInputs): 
     }
   }
 
+  // Index steps and breaking keys in O(S + B) for O(1) cross-referencing
+  // (reduces total compatibility check complexity from O(B * S) to O(C + K log K + S)).
   const steps = plan?.steps ?? [];
+  const stepByKey = new Map<string, MigrationStep>();
+  for (const step of steps) {
+    const composite = stepLookupKey(step.contract, step.key);
+    if (!stepByKey.has(composite)) stepByKey.set(composite, step);
+  }
+  const breakingKeys = new Set<string>(breaking.map((c) => stepLookupKey(c.contract, c.key)));
+
   for (const change of breaking) {
-    const step = steps.find((s) => s.contract === change.contract && s.key === change.key);
+    const step = stepByKey.get(stepLookupKey(change.contract, change.key));
     if (!step) {
       if (plan) {
         violations.push({
@@ -264,12 +286,12 @@ export function checkStorageMigrationCompatibility(input: StorageCompatInputs): 
 
   for (const step of steps) {
     const where = { contract: step.contract, key: step.key };
-    const label = `${step.contract}::${step.key}`;
+    const label = stepLookupKey(step.contract, step.key);
     if (!(step.contract in input.baseline) || !(step.key in input.baseline[step.contract])) {
       violations.push({ code: 'STALE_PLAN_STEP', ...where, message: `${label} is not a v${input.baselineVersion} key` });
       continue;
     }
-    if (!breaking.some((c) => c.contract === step.contract && c.key === step.key)) {
+    if (!breakingKeys.has(label)) {
       warnings.push({ code: 'PLANNED_STEP_WITHOUT_CHANGE', ...where, message: `${label} has a plan step but did not change` });
     }
     if (step.action === 'rewrite') {

@@ -105,6 +105,393 @@
         ]
       },
       "expectedOk": false
+    },
+    "compatible_multi_contract_additive": {
+      "category": "normal",
+      "baselineVersion": 1,
+      "suiteVersion": 1,
+      "candidateVersions": {
+        "bond-issuer": 1,
+        "coupon-engine": 1,
+        "dex-router": 1,
+        "oracle-consumer": 1
+      },
+      "baseline": {
+        "bond-issuer": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" },
+          "HolderBalance(1, GABC)": { "constructor": "HolderBalance", "xdr_hex": "aaaa0001" }
+        },
+        "coupon-engine": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" }
+        },
+        "dex-router": {
+          "Order(1)": { "constructor": "Order", "xdr_hex": "dddd0001" }
+        },
+        "oracle-consumer": {
+          "Report(1)": { "constructor": "Report", "xdr_hex": "eeee0001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" },
+          "HolderBalance(1, GABC)": { "constructor": "HolderBalance", "xdr_hex": "aaaa0001" },
+          "MigrationCursor(1)": { "constructor": "MigrationCursor", "xdr_hex": "aaaa0099" }
+        },
+        "coupon-engine": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" },
+          "MethodologySnapshot(1)": { "constructor": "MethodologySnapshot", "xdr_hex": "cccc0002" }
+        },
+        "dex-router": {
+          "Order(1)": { "constructor": "Order", "xdr_hex": "dddd0001" },
+          "QuoteEscrowLimit": { "constructor": "QuoteEscrowLimit", "xdr_hex": "dddd0009" }
+        },
+        "oracle-consumer": {
+          "Report(1)": { "constructor": "Report", "xdr_hex": "eeee0001" }
+        }
+      },
+      "expectedOk": true,
+      "expectedViolations": []
+    },
+    "breaking_valid_non_inflight_retire": {
+      "category": "normal",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "bond-issuer": 2, "coupon-engine": 2 },
+      "baseline": {
+        "bond-issuer": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" },
+          "LegacyConfigFlag": { "constructor": "LegacyConfigFlag", "xdr_hex": "000000ff" }
+        },
+        "coupon-engine": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" }
+        },
+        "coupon-engine": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore pinned v1 WASM via governance timelock; LegacyConfigFlag defaults to false.",
+        "steps": [
+          {
+            "contract": "bond-issuer",
+            "key": "LegacyConfigFlag",
+            "action": "retire",
+            "description": "Retire unused v1 feature flag after confirming zero readers.",
+            "idempotent": true,
+            "governanceGated": true
+          }
+        ]
+      },
+      "expectedOk": true,
+      "expectedViolations": [],
+      "expectedWarnings": ["VERSION_BUMP_WITHOUT_BREAKING_CHANGE"]
+    },
+    "breaking_without_version_bump": {
+      "category": "failure",
+      "baselineVersion": 1,
+      "suiteVersion": 1,
+      "candidateVersions": { "bond-issuer": 1 },
+      "baseline": {
+        "bond-issuer": {
+          "HolderBalance(1, GABC)": { "constructor": "HolderBalance", "xdr_hex": "aaaa0001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "HolderBalanceV2(1, GABC)": { "constructor": "HolderBalanceV2", "xdr_hex": "bbbb0002" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore pinned v1 WASM.",
+        "steps": [
+          {
+            "contract": "bond-issuer",
+            "key": "HolderBalance(1, GABC)",
+            "action": "rewrite",
+            "to": "HolderBalanceV2(1, GABC)",
+            "description": "Rewrite holder balances.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": true,
+            "migrationWindow": true
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["BREAKING_CHANGE_WITHOUT_VERSION_BUMP"]
+    },
+    "breaking_version_regression": {
+      "category": "failure",
+      "baselineVersion": 2,
+      "suiteVersion": 2,
+      "candidateVersions": { "bond-issuer": 1 },
+      "baseline": {
+        "bond-issuer": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "Admin": { "constructor": "Admin", "xdr_hex": "00000001" }
+        }
+      },
+      "expectedOk": false,
+      "expectedViolations": ["SUITE_VERSION_MISMATCH", "VERSION_REGRESSION"]
+    },
+    "breaking_inflight_state_retired": {
+      "category": "failure",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "coupon-engine": 2 },
+      "baseline": {
+        "coupon-engine": {
+          "EscrowedCredits(1, GABC)": { "constructor": "EscrowedCredits", "xdr_hex": "cc000001" }
+        }
+      },
+      "candidate": {
+        "coupon-engine": {}
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore v1 WASM.",
+        "steps": [
+          {
+            "contract": "coupon-engine",
+            "key": "EscrowedCredits(1, GABC)",
+            "action": "retire",
+            "description": "Unsafe attempt to drop escrowed investor coupon credits.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": true,
+            "migrationWindow": true
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["IN_FLIGHT_STATE_RETIRED"]
+    },
+    "breaking_missing_migration_window": {
+      "category": "failure",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "dex-router": 2 },
+      "baseline": {
+        "dex-router": {
+          "BondEscrow(1, GABC)": { "constructor": "BondEscrow", "xdr_hex": "dd000001" }
+        }
+      },
+      "candidate": {
+        "dex-router": {
+          "BondEscrowV2(1, GABC)": { "constructor": "BondEscrowV2", "xdr_hex": "dd000002" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore v1 WASM and replay open orders.",
+        "steps": [
+          {
+            "contract": "dex-router",
+            "key": "BondEscrow(1, GABC)",
+            "action": "rewrite",
+            "to": "BondEscrowV2(1, GABC)",
+            "description": "Rewrite escrow without freezing trades in a migration window.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": true,
+            "migrationWindow": false
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["MIGRATION_WINDOW_REQUIRED"]
+    },
+    "breaking_missing_rollback": {
+      "category": "failure",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "bond-issuer": 2 },
+      "baseline": {
+        "bond-issuer": {
+          "HolderBalance(1, GABC)": { "constructor": "HolderBalance", "xdr_hex": "aaaa0001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "HolderBalanceV2(1, GABC)": { "constructor": "HolderBalanceV2", "xdr_hex": "bbbb0002" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "   ",
+        "steps": [
+          {
+            "contract": "bond-issuer",
+            "key": "HolderBalance(1, GABC)",
+            "action": "rewrite",
+            "to": "HolderBalanceV2(1, GABC)",
+            "description": "Rewrite without rollback instructions.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": true,
+            "migrationWindow": true
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["MISSING_ROLLBACK"]
+    },
+    "breaking_draft_plan_rejected": {
+      "category": "failure",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "bond-issuer": 2 },
+      "baseline": {
+        "bond-issuer": {
+          "HolderBalance(1, GABC)": { "constructor": "HolderBalance", "xdr_hex": "aaaa0001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "HolderBalanceV2(1, GABC)": { "constructor": "HolderBalanceV2", "xdr_hex": "bbbb0002" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "draft",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore v1 WASM before finalize_migration.",
+        "steps": [
+          {
+            "contract": "bond-issuer",
+            "key": "HolderBalance(1, GABC)",
+            "action": "rewrite",
+            "to": "HolderBalanceV2(1, GABC)",
+            "description": "Draft rewrite step not yet marked ready.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": true,
+            "migrationWindow": true
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["PLAN_NOT_READY"]
+    },
+    "breaking_non_idempotent_non_resumable_retry": {
+      "category": "retry",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "oracle-consumer": 2 },
+      "baseline": {
+        "oracle-consumer": {
+          "Report(1)": { "constructor": "Report", "xdr_hex": "ee000001" }
+        }
+      },
+      "candidate": {
+        "oracle-consumer": {
+          "ReportV2(1)": { "constructor": "ReportV2", "xdr_hex": "ee000002" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore v1 WASM before finalize_migration.",
+        "steps": [
+          {
+            "contract": "oracle-consumer",
+            "key": "Report(1)",
+            "action": "rewrite",
+            "to": "ReportV2(1)",
+            "description": "Non-idempotent and non-resumable keyed rewrite cannot survive partial retry.",
+            "idempotent": false,
+            "resumable": false,
+            "governanceGated": true,
+            "migrationWindow": true
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["NON_IDEMPOTENT_STEP", "NON_RESUMABLE_STEP"]
+    },
+    "breaking_partial_ungated_plan": {
+      "category": "authorization",
+      "baselineVersion": 1,
+      "suiteVersion": 2,
+      "candidateVersions": { "bond-issuer": 2, "coupon-engine": 2 },
+      "baseline": {
+        "bond-issuer": {
+          "HolderBalance(1, GABC)": { "constructor": "HolderBalance", "xdr_hex": "aaaa0001" }
+        },
+        "coupon-engine": {
+          "PeriodInfo(1, 0)": { "constructor": "PeriodInfo", "xdr_hex": "cc000001" }
+        }
+      },
+      "candidate": {
+        "bond-issuer": {
+          "HolderBalanceV2(1, GABC)": { "constructor": "HolderBalanceV2", "xdr_hex": "bbbb0002" }
+        },
+        "coupon-engine": {
+          "PeriodInfoV2(1, 0)": { "constructor": "PeriodInfoV2", "xdr_hex": "cc000002" }
+        }
+      },
+      "plan": {
+        "fromVersion": 1,
+        "toVersion": 2,
+        "status": "ready",
+        "baseline": "storage_keys.v1.json",
+        "rollback": "Restore pinned v1 WASM hashes for both contracts.",
+        "steps": [
+          {
+            "contract": "bond-issuer",
+            "key": "HolderBalance(1, GABC)",
+            "action": "rewrite",
+            "to": "HolderBalanceV2(1, GABC)",
+            "description": "Governance-gated holder balance rewrite.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": true,
+            "migrationWindow": true
+          },
+          {
+            "contract": "coupon-engine",
+            "key": "PeriodInfo(1, 0)",
+            "action": "rewrite",
+            "to": "PeriodInfoV2(1, 0)",
+            "description": "Ungated step bypasses governance timelock.",
+            "idempotent": true,
+            "resumable": true,
+            "governanceGated": false,
+            "migrationWindow": true
+          }
+        ]
+      },
+      "expectedOk": false,
+      "expectedViolations": ["UNGATED_STEP"]
     }
   }
 }

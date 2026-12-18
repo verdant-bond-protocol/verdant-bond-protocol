@@ -3,12 +3,15 @@
  * authorization paths. Runs the real JobQueueService/RedisService over the
  * deterministic in-memory chaos client, so degrade semantics are production's.
  */
-import { ForbiddenException, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { JobQueueService } from './job-queue.service';
 import { WorkerService } from './worker.service';
 import {
   DEFAULT_QUEUE_LIMITS,
+  MAX_OPERATION_COST,
   QueueBackpressureException,
+  classifyPressure,
+  computeAdaptiveRetryAfter,
   decideAdmission,
   resolveQueueLimits,
 } from './queue-backpressure';
@@ -25,8 +28,12 @@ const ENV_KEYS = [
   'JOB_QUEUE_BACKPRESSURE',
   'JOB_QUEUE_MAX_DEPTH',
   'JOB_QUEUE_ADMIN_RESERVE',
+  'JOB_QUEUE_HIGH_WATERMARK_RATIO',
   'JOB_QUEUE_MAX_DEPTH_DATA_EXPORT',
   'JOB_QUEUE_USER_MAX_DEPTH_DATA_EXPORT',
+  'JOB_QUEUE_MAX_COST_DATA_EXPORT',
+  'JOB_QUEUE_ADMIN_RESERVE_DATA_EXPORT',
+  'JOB_QUEUE_RETRY_AFTER_DATA_EXPORT',
   'STELLAR_PUBLIC_KEY',
 ];
 const savedEnv: Record<string, string | undefined> = {};
@@ -337,5 +344,105 @@ describe('RFC 7807 mapping of backpressure', () => {
     expect(response.status).toHaveBeenCalledWith(429);
     expect(response.setHeader).toHaveBeenCalledWith('Retry-After', '60');
     expect(json.mock.calls[0][0]).toMatchObject({ code: ErrorCode.QUEUE_BACKPRESSURE, retryable: true, status: 429 });
+  });
+});
+
+describe('Cost-weighted & adaptive backpressure for expensive operations (#699)', () => {
+  it('normal path: classifies pressure levels across normal, elevated, and saturated thresholds', () => {
+    expect(classifyPressure(0, 10, 0.8)).toBe('normal');
+    expect(classifyPressure(7, 10, 0.8)).toBe('normal');
+    expect(classifyPressure(8, 10, 0.8)).toBe('elevated');
+    expect(classifyPressure(10, 10, 0.8)).toBe('saturated');
+  });
+
+  it('normal path: computes deterministic adaptive Retry-After bounded in [base, 2*base]', () => {
+    expect(computeAdaptiveRetryAfter(60, 10, 10)).toBe(60);
+    expect(computeAdaptiveRetryAfter(60, 15, 10)).toBe(90);
+    expect(computeAdaptiveRetryAfter(60, 50, 10)).toBe(120);
+  });
+
+  it('normal & failure path: enforces weighted cost budget for expensive operations without persisting rejected jobs', async () => {
+    const redis = new ChaosRedisClient();
+    process.env.JOB_QUEUE_MAX_DEPTH_DATA_EXPORT = '10';
+    process.env.JOB_QUEUE_USER_MAX_DEPTH_DATA_EXPORT = '10';
+    process.env.JOB_QUEUE_MAX_COST_DATA_EXPORT = '10';
+    const q = new TestQueue(chaosRedisService(redis));
+
+    // Two normal exports (costWeight 3 each => weightedDepth 6).
+    const first = await q.enqueue(exportJob('alice'));
+    await q.enqueue(exportJob('bob'));
+
+    // Expensive operation (operationCost = 6 => 6 + 6 = 12 > maxCost 10) is shed with scope='cost'.
+    const err = await rejection(q.enqueue(exportJob('carol'), undefined, { operationCost: 6 }));
+    expect(err.getStatus()).toBe(429);
+    expect(err.scope).toBe('cost');
+    expect(err.retryAfterSeconds).toBeGreaterThanOrEqual(
+      DEFAULT_QUEUE_LIMITS.types[JobType.DATA_EXPORT].retryAfterSeconds,
+    );
+    expect(redis.members('job:queue')).toHaveLength(2);
+
+    // Retry path: once first job completes (weightedDepth drops to 3), retrying the expensive op succeeds (3 + 6 = 9 <= 10).
+    await q.markSuccess(first.id);
+    await expect(q.enqueue(exportJob('carol'), undefined, { operationCost: 6 })).resolves.toMatchObject({
+      status: JobStatus.PENDING,
+    });
+  });
+
+  it('authorization path: privileged operations use adminCostReserve when non-privileged cost budget is full', async () => {
+    const redis = new ChaosRedisClient();
+    process.env.JOB_QUEUE_MAX_DEPTH_DATA_EXPORT = '10';
+    process.env.JOB_QUEUE_USER_MAX_DEPTH_DATA_EXPORT = '10';
+    process.env.JOB_QUEUE_MAX_COST_DATA_EXPORT = '6';
+    process.env.JOB_QUEUE_ADMIN_RESERVE_DATA_EXPORT = '2';
+    const q = new TestQueue(chaosRedisService(redis));
+
+    await q.enqueue(exportJob('alice'));
+    await q.enqueue(exportJob('bob')); // weightedDepth = 6 === maxCost
+
+    // Non-privileged caller is blocked on cost budget.
+    expect((await rejection(q.enqueue(exportJob('carol')))).scope).toBe('cost');
+    // Privileged caller may use adminCostReserve (2 * 3 = 6 extra cost => 12 total).
+    await expect(
+      q.enqueue(exportJob('admin'), undefined, { privileged: true, operationCost: 6 }),
+    ).resolves.toMatchObject({ status: JobStatus.PENDING });
+  });
+
+  it('failure path: rejects invalid operationCost before acquiring lock or touching Redis', async () => {
+    const redis = new ChaosRedisClient();
+    const q = new TestQueue(chaosRedisService(redis));
+    await expect(q.enqueue(exportJob('alice'), undefined, { operationCost: 0 })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(
+      q.enqueue(exportJob('alice'), undefined, { operationCost: MAX_OPERATION_COST + 1 }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(redis.members('job:queue')).toEqual([]);
+  });
+
+  it('observability & env hardening: exposes weighted metrics and pressureLevel while ignoring invalid env ratios', async () => {
+    const redis = new ChaosRedisClient();
+    process.env.JOB_QUEUE_MAX_DEPTH_DATA_EXPORT = '4';
+    process.env.JOB_QUEUE_USER_MAX_DEPTH_DATA_EXPORT = '4';
+    process.env.JOB_QUEUE_HIGH_WATERMARK_RATIO = '0.75';
+    const q = new TestQueue(chaosRedisService(redis));
+
+    await q.enqueue(exportJob('u1'));
+    await q.enqueue(exportJob('u2'));
+    expect((await q.getBackpressureStatus()).types[JobType.DATA_EXPORT]).toMatchObject({
+      depth: 2,
+      weightedDepth: 6,
+      pressureLevel: 'normal',
+    });
+
+    await q.enqueue(exportJob('u3')); // 3/4 = 0.75 => elevated
+    expect((await q.getBackpressureStatus()).types[JobType.DATA_EXPORT]).toMatchObject({
+      depth: 3,
+      weightedDepth: 9,
+      utilization: 0.75,
+      pressureLevel: 'elevated',
+    });
+
+    // Invalid ratio falls back safely to default 0.8.
+    expect(resolveQueueLimits({ JOB_QUEUE_HIGH_WATERMARK_RATIO: '5.0' }).highWatermarkRatio).toBe(0.8);
   });
 });
