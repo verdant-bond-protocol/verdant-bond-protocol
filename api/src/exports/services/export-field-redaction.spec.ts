@@ -29,6 +29,7 @@ function holding(id: string, ownerUserId = 'alice'): ExportableRecord {
       privateKey: 'S-SECRET',
       wallet: { address: 'GABC', signingSeed: 'SEED', NONCE: 4 },
       beneficiaries: [{ name: 'Bob', passportNumber: 'X12345678' }],
+      rawKycDocument: { taxId: 'leak-if-not-stripped' },
     },
   };
 }
@@ -102,7 +103,7 @@ describe('export field redaction (#506)', () => {
         wallet: { address: 'GABC' },
         beneficiaries: [{ name: 'Bob', passportNumber: '*****5678' }],
       });
-      expect(JSON.stringify(out)).not.toMatch(/S-SECRET|SEED|manual review|123-45/);
+      expect(JSON.stringify(out)).not.toMatch(/S-SECRET|SEED|manual review|123-45|leak-if-not-stripped/);
     });
 
     it('applies each role’s own field list (issuers see risk score, not PII)', async () => {

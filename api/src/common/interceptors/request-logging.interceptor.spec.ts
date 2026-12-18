@@ -95,12 +95,19 @@ describe('request logging correlation and redaction', () => {
       }),
     };
     const interceptor = new RequestLoggingInterceptor();
+    const loggedErrors: string[] = [];
+    (interceptor as any).logger.error = (message: string) => loggedErrors.push(message);
+    const error = Object.assign(new Error('boom'), {
+      authorization: 'Bearer sensitive-token',
+      walletAddress: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    });
 
-    interceptor.intercept(context, { handle: () => throwError(() => new Error('boom')) } as any).subscribe({
+    interceptor.intercept(context, { handle: () => throwError(() => error) } as any).subscribe({
       error: (err) => {
-        expect(redactLogValue({ sourceSecretKey: 'raw-secret' })).toEqual({
-          sourceSecretKey: '[REDACTED]',
-        });
+        expect(loggedErrors).toHaveLength(1);
+        expect(loggedErrors[0]).toContain('"authorization":"[REDACTED]"');
+        expect(loggedErrors[0]).toContain('"walletAddress":"GABCDE...WXYZ"');
+        expect(loggedErrors[0]).not.toContain('sensitive-token');
         expect(err.message).toBe('boom');
         done();
       },
