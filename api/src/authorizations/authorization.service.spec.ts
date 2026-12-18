@@ -26,9 +26,22 @@ describe('AuthorizationService', () => {
     const afterExpiry = NOW + ONE_HOUR + 1;
 
     expect(service.isActive(grant.id, afterExpiry)).toBe(false);
+    expect(service.isAuthorized(SUBJECT, 'covenant:report', afterExpiry)).toBe(false);
     expect(service.effectiveStatus(grant, afterExpiry)).toBe(AuthorizationStatus.Expired);
     // The stored record itself has not been touched by a read.
     expect(service.get(grant.id).status).toBe(AuthorizationStatus.Active);
+  });
+
+  it('authorizes only the grantee for the exact scope, until expiry or revocation', () => {
+    const grant = service.grant(SUBJECT, 'bond:redeem:bond-1', GRANTOR, ONE_HOUR, NOW);
+
+    expect(service.isAuthorized(SUBJECT, 'bond:redeem:bond-1', NOW)).toBe(true);
+    expect(service.isAuthorized(SUBJECT, 'bond:redeem:bond-2', NOW)).toBe(false);
+    expect(service.isAuthorized(STRANGER, 'bond:redeem:bond-1', NOW)).toBe(false);
+    expect(service.isAuthorized(SUBJECT, 'bond:redeem:bond-1', NOW + ONE_HOUR)).toBe(false);
+
+    service.revoke(grant.id, GRANTOR, NOW + 1);
+    expect(service.isAuthorized(SUBJECT, 'bond:redeem:bond-1', NOW + 1)).toBe(false);
   });
 
   it('cleaned: cleanupExpired transitions lapsed grants to Expired and reports which ones', () => {

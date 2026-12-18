@@ -323,42 +323,52 @@ export class DisputeLifecycle {
 
   async submitEvidence(actor: DisputeActor, id: string, input: EvidenceInput): Promise<Evidence> {
     this.requireActor(actor);
-    const d = await this.load(id);
-    const role = this.partyRole(actor, d);
-    if (!role) throw new DisputeError('forbidden', 'only the claimant or respondent may submit evidence');
-
     const contentHash = this.text(input.contentHash, 'contentHash', 128);
     if (!SHA256_HEX.test(contentHash) && !CID.test(contentHash)) {
       throw new DisputeError('invalid', 'contentHash must be a sha256 hex digest or an IPFS CID');
     }
     const description = this.text(input.description, 'description', MAX_TEXT);
 
-    const duplicate = d.evidence.find((e) => e.role === role && e.contentHash === contentHash);
-    if (duplicate) return duplicate;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const d = await this.load(id);
+      const role = this.partyRole(actor, d);
+      if (!role) throw new DisputeError('forbidden', 'only the claimant or respondent may submit evidence');
 
-    if (isFinal(d.status) || d.pendingSettlement) {
-      throw new DisputeError('invalid_state', `dispute is ${d.pendingSettlement ? 'settling' : d.status}`);
-    }
-    const now = this.clock();
-    if (now >= d.evidenceDeadline) throw new DisputeError('deadline_passed', 'evidence window has closed');
-    if (d.evidence.filter((e) => e.role === role).length >= this.maxEvidencePerParty) {
-      throw new DisputeError('invalid', `evidence limit of ${this.maxEvidencePerParty} reached`);
+      const duplicate = d.evidence.find((e) => e.role === role && e.contentHash === contentHash);
+      if (duplicate) return duplicate;
+
+      if (isFinal(d.status) || d.pendingSettlement) {
+        throw new DisputeError('invalid_state', `dispute is ${d.pendingSettlement ? 'settling' : d.status}`);
+      }
+      const now = this.clock();
+      if (now >= d.evidenceDeadline) throw new DisputeError('deadline_passed', 'evidence window has closed');
+      if (d.evidence.filter((e) => e.role === role).length >= this.maxEvidencePerParty) {
+        throw new DisputeError('invalid', `evidence limit of ${this.maxEvidencePerParty} reached`);
+      }
+
+      const evidence: Evidence = {
+        id: `evd_${sha(`${d.id}\u0000${role}\u0000${contentHash}`).slice(0, 16)}`,
+        submittedBy: actor.id,
+        role,
+        contentHash,
+        description,
+        submittedAt: now,
+      };
+      const expected = d.version;
+      d.evidence.push(evidence);
+      d.history.push({ type: 'evidence_submitted', actor: actor.id, at: now, detail: evidence.id });
+      d.version += 1;
+      try {
+        await this.store.save(d, expected);
+        return evidence;
+      } catch (error) {
+        if (!(error instanceof DisputeError) || error.code !== 'conflict' || attempt === 1) {
+          throw error;
+        }
+      }
     }
 
-    const evidence: Evidence = {
-      id: `evd_${sha(`${d.id}\u0000${role}\u0000${contentHash}`).slice(0, 16)}`,
-      submittedBy: actor.id,
-      role,
-      contentHash,
-      description,
-      submittedAt: now,
-    };
-    const expected = d.version;
-    d.evidence.push(evidence);
-    d.history.push({ type: 'evidence_submitted', actor: actor.id, at: now, detail: evidence.id });
-    d.version += 1;
-    await this.store.save(d, expected);
-    return evidence;
+    throw new DisputeError('conflict', `could not append evidence to dispute ${id} after retry`);
   }
 
   async resolve(actor: DisputeActor, id: string, ruling: RulingInput): Promise<Dispute> {
