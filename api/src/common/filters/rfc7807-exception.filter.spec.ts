@@ -1,7 +1,8 @@
 import { BadRequestException, UnauthorizedException, InternalServerErrorException } from '@nestjs/common';
 import { Rfc7807ExceptionFilter } from './rfc7807-exception.filter';
 import { ContractException, StableErrorCode } from '../../stellar/contract-errors';
-import { ErrorCode, ErrorTaxonomy, DomainException } from '../errors/error-codes';
+import { ErrorCode, ErrorTaxonomy, DomainException, remediationFor } from '../errors/error-codes';
+import { ApiProblemException } from '../errors/problem-exception';
 
 function makeHost(exceptionPath = '/api/test') {
   const json = jest.fn();
@@ -74,12 +75,17 @@ describe('Rfc7807ExceptionFilter', () => {
       expect.objectContaining({
         title: 'Contract Error',
         code: ErrorCode.SETTLEMENT_FAILED,
-        detail: ErrorTaxonomy[ErrorCode.SETTLEMENT_FAILED].safeMessage,
-        retryable: true,
+        // #641: an already-filled order is a conflict, not a transient failure.
+        detail: 'Marketplace order is already filled',
+        retryable: false,
         contract: {
           address: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
           method: 'buy_order',
           rawErrorCode: 5,
+          code: StableErrorCode.DEX_ORDER_ALREADY_FILLED,
+          category: 'DEX',
+          errorClass: 'conflict',
+          retryStrategy: 'none',
         },
       }),
     );
@@ -105,6 +111,32 @@ describe('Rfc7807ExceptionFilter', () => {
     expect(jsonCall.detail).not.toContain('Database');
   });
 
+  it('does not expose a stack trace or internal cause in the response body', () => {
+    const { host, json } = makeHost();
+    const filter = new Rfc7807ExceptionFilter();
+    const internal = new InternalServerErrorException('Database connection pool exhausted at host db-primary:5432');
+
+    filter.catch(internal, host);
+
+    const body = json.mock.calls[0][0];
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain('stack');
+    expect(serialized).not.toContain('db-primary');
+    expect(serialized).not.toContain('5432');
+    expect(body.detail).toBe(ErrorTaxonomy[ErrorCode.INTERNAL_ERROR].safeMessage);
+  });
+
+  it('replaces raw unauthorized message with the taxonomy safe message', () => {
+    const { host, json } = makeHost();
+    const filter = new Rfc7807ExceptionFilter();
+
+    filter.catch(new UnauthorizedException('jwt malformed: header.payload.signature'), host);
+
+    const body = json.mock.calls[0][0];
+    expect(body.detail).toBe(ErrorTaxonomy[ErrorCode.UNAUTHORIZED].safeMessage);
+    expect(JSON.stringify(body)).not.toContain('jwt malformed');
+  });
+
   it('handles custom domain exceptions cleanly', () => {
     const { host, status, json } = makeHost();
     const filter = new Rfc7807ExceptionFilter();
@@ -117,6 +149,43 @@ describe('Rfc7807ExceptionFilter', () => {
         code: ErrorCode.INSUFFICIENT_BALANCE,
         detail: ErrorTaxonomy[ErrorCode.INSUFFICIENT_BALANCE].safeMessage,
         retryable: false,
+        remediation: remediationFor(ErrorCode.INSUFFICIENT_BALANCE),
+      }),
+    );
+  });
+
+  it('always includes a remediation hint in the problem details', () => {
+    const { host, json } = makeHost();
+    const filter = new Rfc7807ExceptionFilter();
+
+    filter.catch(new UnauthorizedException('Token expired or invalid'), host);
+
+    const problem = json.mock.calls[0][0];
+    expect(typeof problem.remediation).toBe('string');
+    expect(problem.remediation.length).toBeGreaterThan(0);
+  });
+
+  it('renders ApiProblemException with its stable code, status, remediation and context', () => {
+    const { host, status, json } = makeHost('/api/bonds');
+    const filter = new Rfc7807ExceptionFilter();
+
+    filter.catch(
+      new ApiProblemException(ErrorCode.RISK_REVIEW_REQUIRED, {
+        status: 403,
+        context: { score: 90, band: 'high', reasons: ['velocity'] },
+      }),
+      host,
+    );
+
+    expect(status).toHaveBeenCalledWith(403);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: `https://errors.verdant-bond-protocol.org/${ErrorCode.RISK_REVIEW_REQUIRED}`,
+        code: ErrorCode.RISK_REVIEW_REQUIRED,
+        status: 403,
+        retryable: false,
+        remediation: remediationFor(ErrorCode.RISK_REVIEW_REQUIRED),
+        context: { score: 90, band: 'high', reasons: ['velocity'] },
       }),
     );
   });

@@ -1,16 +1,12 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigService } from './config.service';
 import { EnvConfigValidator } from '../common/config/env-config.validator';
-
-@Global()
-@Module({
-  providers: [ConfigService, EnvConfigValidator],
-  exports: [ConfigService, EnvConfigValidator],
 import { FeatureFlagsService } from './feature-flags.service';
+import { FeatureFlagsRollbackService } from './feature-flags-rollback.service';
 
 @Global()
 @Module({
-  providers: [ConfigService, FeatureFlagsService],
-  exports: [ConfigService, FeatureFlagsService],
+  providers: [ConfigService, EnvConfigValidator, FeatureFlagsService, FeatureFlagsRollbackService],
+  exports: [ConfigService, EnvConfigValidator, FeatureFlagsService, FeatureFlagsRollbackService],
 })
 export class ConfigModule {}

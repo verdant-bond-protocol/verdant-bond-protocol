@@ -168,11 +168,49 @@ export class RedisService {
     }
   }
 
+  async sRem(key: string, value: string): Promise<void> {
+    try {
+      await this.redis.sRem(key, value);
+    } catch (error) {
+      this.logDegraded('sRem', key, error);
+    }
+  }
+
   async sMembers(key: string): Promise<string[]> {
     try {
       return await this.redis.sMembers(key);
     } catch (error) {
       this.logDegraded('sMembers', key, error);
+      return [];
+    }
+  }
+
+  /**
+   * Like {@link sMembers} but surfaces a Redis failure instead of returning
+   * an empty set, for callers (queue admission, #391) where "empty" would be
+   * read as "plenty of room" and fail open.
+   */
+  async sMembersOrThrow(key: string): Promise<string[]> {
+    try {
+      return await this.redis.sMembers(key);
+    } catch (error) {
+      this.throwUnavailable('sMembers', key, error);
+    }
+  }
+
+  async lpush(key: string, value: string): Promise<void> {
+    try {
+      await this.redis.lPush(key, value);
+    } catch (error) {
+      this.logDegraded('lpush', key, error);
+    }
+  }
+
+  async lrange(key: string, start: number, stop: number): Promise<string[]> {
+    try {
+      return await this.redis.lRange(key, start, stop);
+    } catch (error) {
+      this.logDegraded('lrange', key, error);
       return [];
     }
   }

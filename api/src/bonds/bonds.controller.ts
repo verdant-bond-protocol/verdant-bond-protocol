@@ -1,17 +1,23 @@
 import {
-  Controller, Get, Post, Body, Param, Query, Req, HttpCode, HttpStatus, UseGuards, ParseIntPipe, Header, NotFoundException
+  Controller, Get, Post, Body, Param, Query, Req, Res, HttpCode, HttpStatus, UseGuards, ParseIntPipe, Header, NotFoundException, ForbiddenException, ConflictException
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { BondsService } from './bonds.service';
+import { RegulatorExportService } from './regulator-export.service';
 import { CreateBondDto } from './dto/create-bond.dto';
 import { SubscribeDto } from './dto/subscribe.dto';
 import { DistributeCouponDto } from './dto/distribute-coupon.dto';
+import { DistributeCouponBatchDto } from './dto/distribute-coupon-batch.dto';
 import { ClaimCreditsDto } from './dto/claim-credits.dto';
 import { TransferBondDto } from './dto/transfer-bond.dto';
+import { RedeemBondDto } from './dto/redeem-bond.dto';
 import { PaginationDto } from '../common/dto/pagination.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../common/guards/permissions.guard';
 import { KycGuard } from '../common/guards/kyc.guard';
 import { IntentGuard } from '../common/guards/intent.guard';
+import { RiskGuard } from '../common/risk/risk.guard';
+import { RiskScored } from '../common/risk/risk.decorator';
 import { RequirePermissions } from '../common/decorators/permissions.decorator';
 import { Permission } from '../auth/rbac';
 import { RequireQuota } from '../common/decorators/quota.decorator';
@@ -26,25 +32,45 @@ import {
   HolderListResponse,
   HeldBondResponse,
   CouponDistributionResponse,
+  CouponBatchStatusResponse,
+  CouponBatchDistributionResponse,
   ClaimCreditsResponse,
   TransferResponse,
   UndistributedTotalResponse,
   SweepUndistributedResponse,
   BondDetailResponse,
   ClaimableCreditsResponse,
+  RedeemResponse,
 } from './interfaces/bond.interface';
+
+
+import { CouponBacktestService, PerformanceDataset, BacktestReport } from './coupon-backtest.service';
+import { MaturedBondArchivalService, ArchiveBondDto, RestoreBondDto, ArchivalResult, RestoreResult, BondRestoreVerificationReport } from './matured-bond-archival.service';
+import { Optional } from '@nestjs/common';
+import {
+  SubscriptionCancellationService,
+  CancelSubscriptionDto,
+  SubscriptionCancellationReceipt,
+} from './subscription-cancellation.service';
 
 @ApiTags('bonds')
 @ApiBearerAuth()
 @Controller('bonds')
 export class BondsController {
-  constructor(private readonly bondsService: BondsService) {}
+  constructor(
+    private readonly bondsService: BondsService,
+    private readonly regulatorExportService: RegulatorExportService,
+    private readonly backtestService: CouponBacktestService,
+    @Optional() private readonly archivalService?: MaturedBondArchivalService,
+    @Optional() private readonly cancellationService?: SubscriptionCancellationService,
+  ) {}
 
   @Post()
-  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard, RiskGuard)
   @RequirePermissions(Permission.CREATE_BOND)
   @RequireQuota(QuotaResource.CREATE_BOND)
   @RequireIntent('create_bond')
+  @RiskScored({ operation: 'bond.issue', amountFields: ['faceValue'] })
   @HttpCode(HttpStatus.CREATED)
   async create(@Body() dto: CreateBondDto): Promise<BondResponse> {
     return this.bondsService.create(dto);
@@ -55,10 +81,28 @@ export class BondsController {
     return this.bondsService.findAll(query.page, query.limit);
   }
 
+  /**
+   * Wallet-scoped holdings view (#174). A non-admin may only query holdings
+   * for their own authenticated wallet address; admins may query any address.
+   */
   @Get('held/:address')
+  @UseGuards(JwtAuthGuard)
   async findHeldByAddress(
     @Param('address') address: string,
+    @Req() req: any,
   ): Promise<HeldBondResponse[]> {
+    const requester = req.user?.walletAddress;
+    if (!requester) {
+      throw new ForbiddenException('Authenticated wallet required');
+    }
+
+    const isAdmin = Boolean(
+      process.env.STELLAR_PUBLIC_KEY && requester === process.env.STELLAR_PUBLIC_KEY,
+    );
+    if (address !== requester && !isAdmin) {
+      throw new ForbiddenException('You may only view your own holdings');
+    }
+
     return this.bondsService.findHeldByAddress(address);
   }
 
@@ -87,6 +131,37 @@ export class BondsController {
     return this.bondsService.subscribe(id, dto);
   }
 
+  /**
+   * Safe cancellation of a pending subscription (#639).
+   */
+  @Post(':id/subscribe/cancel')
+  @UseGuards(JwtAuthGuard, KycGuard)
+  @HttpCode(HttpStatus.OK)
+  async cancelSubscription(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CancelSubscriptionDto,
+    @Req() req: any,
+  ): Promise<SubscriptionCancellationReceipt> {
+    const user = req.user;
+    const actorRole = user?.isAdmin ? 'admin' : 'investor';
+    if (!this.cancellationService) {
+      throw new ConflictException({
+        code: 'CANCELLATION_SERVICE_UNAVAILABLE',
+        message: 'Subscription cancellation service is not configured',
+      });
+    }
+    return this.cancellationService.cancel(id, dto, {
+      address: user?.walletAddress || dto.investorAddress,
+      role: actorRole,
+      isAdmin: !!user?.isAdmin,
+    });
+  }
+
+  /**
+   * Public on-chain holder list (#174). Documented intent: On-chain ledger
+   * holder positions are public blockchain data on Stellar, so this aggregate
+   * per-bond holder distribution endpoint remains public for market transparency.
+   */
   @Get(':id/holders')
   async getHolders(
     @Param('id', ParseIntPipe) id: number,
@@ -105,6 +180,33 @@ export class BondsController {
   ): Promise<CouponDistributionResponse> {
     return this.bondsService.distributeCoupon(id, dto);
   }
+
+  /**
+   * Bounded batch distribution for large holder sets (#456).
+   */
+  @Post(':id/coupon-batch')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @RequireIntent('distribute_coupon')
+  @HttpCode(HttpStatus.OK)
+  async distributeCouponBatch(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: DistributeCouponBatchDto,
+  ): Promise<CouponBatchDistributionResponse> {
+    return this.bondsService.distributeCouponBatch(id, dto);
+  }
+
+  /**
+   * Query coupon batch progress and cursor for large distributions (#456).
+   */
+  @Get(':id/coupon-batch-status')
+  async getCouponBatchStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('periodIndex', ParseIntPipe) periodIndex: number,
+  ): Promise<CouponBatchStatusResponse> {
+    return this.bondsService.getCouponBatchStatus(id, periodIndex);
+  }
+
 
   @Post(':id/claim')
   @UseGuards(JwtAuthGuard, KycGuard)
@@ -205,14 +307,112 @@ export class BondsController {
     return this.bondsService.mature(id);
   }
 
+  @Post(':id/redeem')
+  @UseGuards(JwtAuthGuard, KycGuard)
+  @HttpCode(HttpStatus.OK)
+  async redeem(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: RedeemBondDto,
+    @Req() req: any,
+  ): Promise<RedeemResponse> {
+    if (req.user?.walletAddress && req.user.walletAddress !== dto.investorAddress) {
+      throw new ForbiddenException('Cannot redeem on behalf of another wallet address');
+    }
+    return this.bondsService.redeem(id, dto);
+  }
+
   @Get(':id/export')
   @UseGuards(JwtAuthGuard, PermissionsGuard)
   @RequirePermissions(Permission.EXPORT_BOND)
   async exportBond(
     @Param('id', ParseIntPipe) id: number,
+    @Query('format') format: string,
+    @Query('section') section: string,
     @Req() req: any,
-  ): Promise<any> {
+    @Res() res: Response,
+  ): Promise<void> {
     const auditorAddress = req.user?.walletAddress || '';
-    return this.bondsService.exportBond(id, auditorAddress);
+    const rendered = await this.regulatorExportService.export(id, auditorAddress, {
+      format,
+      section,
+    });
+    res.setHeader('Content-Type', rendered.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${rendered.filename}"`);
+    res.send(rendered.body);
+  }
+
+  /**
+   * Run historical performance backtesting for coupon math (#333).
+   * Evaluates imported or synthetic multi-year datasets against contract logic.
+   */
+  @Post('backtest')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async runCouponBacktest(
+    @Body() body: { dataset?: PerformanceDataset; syntheticYears?: number; formulaVersion?: 'V1' | 'V2' | 'COMPARE' },
+  ): Promise<BacktestReport> {
+    const dataset =
+      body.dataset ||
+      this.backtestService.generateSyntheticDataset({
+        years: body.syntheticYears || 5,
+        baseCarbon: 1000,
+        includeSpike: true,
+        includeDrop: true,
+      });
+
+    return this.backtestService.runBacktest(dataset, body.formulaVersion || 'COMPARE');
+  }
+
+  @Post(':id/archive')
+  @RateLimit({ type: 'mutation' })
+  @HttpCode(HttpStatus.OK)
+  async archiveMaturedRecord(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ArchiveBondDto,
+    @Req() req: any,
+  ): Promise<ArchivalResult> {
+    const caller = req.headers?.['x-wallet-address'] || req.user?.walletAddress || '';
+    if (!this.archivalService) {
+      throw new NotFoundException('MaturedBondArchivalService is not available');
+    }
+    return this.archivalService.archiveMaturedRecord(id, dto, caller);
+  }
+
+  @Post(':id/verify-restore')
+  @HttpCode(HttpStatus.OK)
+  async verifyRestore(
+    @Param('id', ParseIntPipe) id: number,
+  ): Promise<BondRestoreVerificationReport> {
+    if (!this.archivalService) {
+      throw new NotFoundException('MaturedBondArchivalService is not available');
+    }
+    return this.archivalService.verifyRestore(id);
+  }
+
+  @Post(':id/restore')
+  @RateLimit({ type: 'mutation' })
+  @HttpCode(HttpStatus.OK)
+  async restoreMaturedRecord(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: RestoreBondDto,
+    @Req() req: any,
+  ): Promise<RestoreResult> {
+    const caller = req.headers?.['x-wallet-address'] || req.user?.walletAddress || '';
+    if (!this.archivalService) {
+      throw new NotFoundException('MaturedBondArchivalService is not available');
+    }
+    return this.archivalService.restoreMaturedRecord(id, dto, caller);
+  }
+
+  @Get(':id/lifecycle')
+  async getArchivalLifecycle(
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    if (!this.archivalService) {
+      throw new NotFoundException('MaturedBondArchivalService is not available');
+    }
+    return this.archivalService.getArchivalLifecycle(id);
   }
 }
+
+

@@ -28,6 +28,29 @@ pub enum BondError {
     OracleStaleManualInterventionRequired = 18,
     /// Coupon distribution is frozen because the project has an active dispute (#193).
     ProjectDisputedAndFrozen = 19,
+    /// Waterfall priorities or balances are invalid.
+    InvalidWaterfall = 20,
+    /// A holder already claimed this priority from this waterfall settlement.
+    WaterfallAlreadyClaimed = 21,
+    /// Requested issuer balance checkpoint is newer than the stored snapshot.
+    InvalidBalanceSnapshot = 22,
+    RedemptionQueueRequired = 23,
+    DuplicateRedemptionRequest = 24,
+    InvalidRedemptionBudget = 25,
+    AuctionRequired = 26,
+    InvalidAuction = 27,
+    AuctionClosed = 28,
+    SubscriptionIneligible = 29,
+    IdentityCapExceeded = 30,
+    InvalidCovenant = 31,
+    InvalidEquivalence = 32,
+    UnknownEquivalence = 33,
+    /// A pending ownership-transfer proposal already exists and has not expired (#416).
+    AdminTransferPending = 34,
+    /// The ownership-transfer acceptance window has elapsed (#416).
+    AdminTransferExpired = 35,
+    /// accept_admin called but no proposal is active (#416).
+    NoAdminTransferPending = 36,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +92,20 @@ pub enum DEXError {
     ZeroAmount = 9,
     InsufficientFunds = 10,
     Overflow = 11,
+    NoPriceData = 12,
+    InvalidMarketConfig = 13,
+    MarketNotConfigured = 14,
+    InvalidOraclePrice = 15,
+    OracleZeroVolume = 16,
+    OracleLowVolume = 17,
+    OracleStale = 18,
+    OraclePaused = 19,
+    PriceDeviationExceeded = 20,
+    LedgerVolumeExceeded = 21,
+    InvalidCommitment = 22,
+    RevealTooEarly = 23,
+    RevealWindowClosed = 24,
+    TransferPreconditionFailed = 40,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,4 +146,7 @@ pub enum GovernanceError {
     TimelockNotElapsed = 8,
     NotQueued = 9,
     AlreadyExecuted = 10,
+    InvalidTrack = 11,
+    InsufficientVotingPower = 12,
+    QuorumNotReached = 13,
 }

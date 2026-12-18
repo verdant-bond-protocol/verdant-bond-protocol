@@ -1,9 +1,10 @@
 import {
-  Controller, Get, Post, Delete, Body, Param, Query, Req,
-  HttpCode, HttpStatus, ParseIntPipe, UseGuards, NotFoundException,
+  Controller, Get, Post, Put, Delete, Body, Param, Query, Req,
+  HttpCode, HttpStatus, ParseIntPipe, UseGuards, NotFoundException, BadRequestException, ForbiddenException,
 } from '@nestjs/common';
 import { DexService } from './dex.service';
 import { LiquidityService } from './liquidity.service';
+import { PriceImpactService } from './price-impact.service';
 import { StellarService } from '../stellar/stellar.service';
 import { DexReconciliationService, ReconciliationReport } from './dex.reconciliation.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -12,11 +13,15 @@ import { BuyBondDto } from './dto/buy-bond.dto';
 import { DepositQuoteDto } from './dto/deposit-quote.dto';
 import { WithdrawQuoteDto } from './dto/withdraw-quote.dto';
 import { QuoteBalanceQueryDto } from './dto/quote-balance-query.dto';
+import { UpdatePriceImpactConfigDto } from './dto/price-impact-config.dto';
 import { RateLimit } from '../common/decorators/rate-limit.decorator';
 import {
   OrderResponse,
   PriceFeedResponse,
+  PriceImpactConfig,
+  PriceImpactEvaluation,
   PriceLevel,
+  QuoteAsset,
   QuoteBalanceResponse,
   QuoteTransactionResponse,
   SlippageResponse,
@@ -31,6 +36,7 @@ export class MarketplaceController {
   constructor(
     private readonly dexService: DexService,
     private readonly liquidityService: LiquidityService,
+    private readonly priceImpactService: PriceImpactService,
     private readonly stellarService: StellarService,
     private readonly reconciliation: DexReconciliationService,
   ) {}
@@ -147,24 +153,105 @@ export class MarketplaceController {
   @Get('prices')
   async getPriceFeed(
     @Query('bondId') bondId?: number,
+    @Query('quoteAsset') quoteAsset?: QuoteAsset,
   ): Promise<PriceFeedResponse[]> {
-    return this.liquidityService.getPriceFeed(bondId ? Number(bondId) : undefined);
+    return this.liquidityService.getPriceFeed(
+      bondId ? Number(bondId) : undefined,
+      quoteAsset,
+    );
   }
 
   @Get('prices/:bondId/best')
   async getBestPrice(
     @Param('bondId', ParseIntPipe) bondId: number,
     @Query('side') side: 'buy' | 'sell' = 'sell',
+    @Query('quoteAsset') quoteAsset?: QuoteAsset,
   ): Promise<PriceLevel> {
-    return this.liquidityService.getBestPrice(bondId, side);
+    return this.liquidityService.getBestPrice(bondId, side, quoteAsset);
   }
 
   @Get('prices/:bondId/slippage')
   async calculateSlippage(
     @Param('bondId', ParseIntPipe) bondId: number,
-    @Query('amount') amount: number,
+    @Query('amount') amount: string,
+    @Query('quoteAsset') quoteAsset: QuoteAsset = 'USDC',
   ): Promise<SlippageResponse> {
-    return this.liquidityService.calculateSlippage(bondId, Number(amount));
+    return this.liquidityService.calculateSlippage(bondId, amount, quoteAsset);
+  }
+
+  /**
+   * Pre-trade preview. Pass `orderId` to preview the exact fill a buy would
+   * make and `maxPriceImpactBps` to apply your own slippage tolerance (#638);
+   * the response then matches what `POST /marketplace/buy` will enforce.
+   */
+  @Get('prices/:bondId/impact')
+  async evaluatePriceImpact(
+    @Param('bondId', ParseIntPipe) bondId: number,
+    @Query('amount') amount: string,
+    @Query('quoteAsset') quoteAsset: QuoteAsset = 'USDC',
+    @Query('orderId') orderId?: string,
+    @Query('maxPriceImpactBps') maxPriceImpactBps?: string,
+  ): Promise<PriceImpactEvaluation> {
+    const options: { targetOrder?: OrderResponse; maxPriceImpactBps?: number } = {};
+    if (maxPriceImpactBps !== undefined) {
+      if (!/^\d+$/.test(maxPriceImpactBps)) {
+        throw new BadRequestException('maxPriceImpactBps must be an integer between 0 and 10000');
+      }
+      options.maxPriceImpactBps = Number(maxPriceImpactBps);
+    }
+    if (orderId !== undefined) {
+      if (!/^[1-9]\d*$/.test(orderId)) {
+        throw new BadRequestException('orderId must be a positive integer');
+      }
+      const order = await this.dexService.getOrder(Number(orderId));
+      if (order.bondId !== bondId) {
+        throw new BadRequestException(`Order ${orderId} does not belong to bond ${bondId}`);
+      }
+      options.targetOrder = order;
+    }
+    return this.priceImpactService.evaluatePriceImpact(bondId, amount, quoteAsset, options);
+  }
+
+  @Get('config/:bondId/impact-limits')
+  async getPriceImpactConfig(
+    @Param('bondId', ParseIntPipe) bondId: number,
+  ): Promise<PriceImpactConfig> {
+    return this.priceImpactService.getConfig(bondId);
+  }
+
+  @Put('config/:bondId/impact-limits')
+  @RateLimit({ type: 'mutation' })
+  @HttpCode(HttpStatus.OK)
+  async updatePriceImpactConfig(
+    @Param('bondId', ParseIntPipe) bondId: number,
+    @Body() dto: UpdatePriceImpactConfigDto,
+    @Req() req: any,
+  ): Promise<PriceImpactConfig> {
+    const operator = req.headers['x-wallet-address'] as string;
+    if (!operator) {
+      throw new BadRequestException('Missing x-wallet-address header for operator authorization');
+    }
+    // #638: loosening a thin market's limits is a privileged action. Any
+    // wallet header used to be accepted; only the protocol admin may now
+    // change them (same identity AdminGuard checks). Fail closed when the
+    // admin key is not configured.
+    const adminKey = process.env.STELLAR_PUBLIC_KEY;
+    if (!adminKey || operator !== adminKey) {
+      throw new ForbiddenException('Only the protocol admin may change price impact limits');
+    }
+    const patch: Partial<PriceImpactConfig> = {};
+    if (dto.illiquidThresholdAmount !== undefined) patch.illiquidThresholdAmount = dto.illiquidThresholdAmount;
+    if (dto.moderateThresholdAmount !== undefined) patch.moderateThresholdAmount = dto.moderateThresholdAmount;
+    if (dto.maxIlliquidDepthConsumptionBps !== undefined) patch.maxIlliquidDepthConsumptionBps = dto.maxIlliquidDepthConsumptionBps;
+    if (dto.maxLiquidImpactBps !== undefined || dto.maxModerateImpactBps !== undefined || dto.maxIlliquidImpactBps !== undefined) {
+      const current = await this.priceImpactService.getConfig(bondId);
+      patch.tierImpactLimitsBps = {
+        LIQUID: dto.maxLiquidImpactBps ?? current.tierImpactLimitsBps.LIQUID,
+        MODERATE: dto.maxModerateImpactBps ?? current.tierImpactLimitsBps.MODERATE,
+        ILLIQUID: dto.maxIlliquidImpactBps ?? current.tierImpactLimitsBps.ILLIQUID,
+      };
+    }
+    return this.priceImpactService.setConfig(bondId, patch);
   }
 
   /**

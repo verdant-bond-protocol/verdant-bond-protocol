@@ -1,9 +1,18 @@
-import { Injectable, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import {
+  Injectable,
+  BadRequestException,
+  ForbiddenException,
+  GatewayTimeoutException,
+  Logger,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ContractService } from '../stellar/contract.service';
 import { ContractException } from '../stellar/contract-errors';
 import { StellarService } from '../stellar/stellar.service';
 import { ComplianceAttestationService } from '../compliance/services/compliance-attestation.service';
 import { ComplianceRulesEngine } from '../compliance/services/compliance-rules.engine';
+import { ComplianceSnapshotService } from '../compliance/services/compliance-snapshot.service';
 import { TrancheType } from '../compliance/interfaces/compliance.interface';
 import { NonceService } from '../common/services/nonce.service';
 import { RedisService } from '../common/services/redis.service';
@@ -12,31 +21,37 @@ import { HolderIndexService } from './holder-index.service';
 import { CreateBondDto } from './dto/create-bond.dto';
 import { SubscribeDto } from './dto/subscribe.dto';
 import { DistributeCouponDto } from './dto/distribute-coupon.dto';
+import { DistributeCouponBatchDto } from './dto/distribute-coupon-batch.dto';
 import { ClaimCreditsDto } from './dto/claim-credits.dto';
 import { TransferBondDto } from './dto/transfer-bond.dto';
+import { RedeemBondDto } from './dto/redeem-bond.dto';
 import { nativeToScVal, scValToNative, Address, xdr } from '@stellar/stellar-sdk';
 import * as crypto from 'crypto';
 import {
   BondResponse,
+  BondDetailResponse,
   HeldBondResponse,
   SubscriptionResponse,
   HolderListResponse,
   CouponDistributionResponse,
+  CouponBatchStatusResponse,
+  CouponBatchDistributionResponse,
   ClaimCreditsResponse,
+  ClaimableCreditsResponse,
   TransferResponse,
   UndistributedTotalResponse,
   SweepUndistributedResponse,
-  BondDetailResponse,
+  RedeemResponse,
   BondStatusEnum,
   BondMaturityStatusEnum,
   CreditTypeEnum,
   ClaimableCreditDetail,
-  ClaimableCreditsResponse,
 } from './interfaces/bond.interface';
 import { toBigIntString } from '../common/utils';
 import { ConfigService } from '../config/config.service';
 import { OracleService } from '../oracle/oracle.service';
 import { ReportStatus } from '../oracle/interfaces/oracle.interface';
+
 
 const BOND_ERROR_CODE = {
   NotInitialized: 1,
@@ -53,6 +68,7 @@ const BOND_ERROR_CODE = {
 
 @Injectable()
 export class BondsService {
+  private readonly logger = new Logger(BondsService.name);
   constructor(
     private readonly contractService: ContractService,
     private readonly stellarService: StellarService,
@@ -64,11 +80,14 @@ export class BondsService {
     @Optional() private readonly oracleService?: OracleService,
     @Optional() private readonly complianceAttestation?: ComplianceAttestationService,
     @Optional() private readonly complianceRulesEngine?: ComplianceRulesEngine,
+    @Optional() private readonly complianceSnapshots?: ComplianceSnapshotService,
   ) {}
 
   async create(dto: CreateBondDto): Promise<BondResponse> {
     const adminSecret = this.getAdminSecret();
     const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
+
+
     const nonce = await this.nonceService.next(this.configService.getBondIssuerAddress(), adminAddress);
 
     const configScVal = this.encodeBondConfig(dto);
@@ -82,6 +101,7 @@ export class BondsService {
     const bondId = Number(scValToNative(result));
     const bond = await this.buildBondResponse(bondId);
     await this.redis.setEx(`bond:${bondId}`, 300, JSON.stringify(bond));
+    return bond;
     return { ...bond, transactionHash };
   }
 
@@ -164,9 +184,9 @@ export class BondsService {
   }
 
   async subscribe(id: number, dto: SubscribeDto): Promise<SubscriptionResponse> {
+    const investorSecret = this.signingKeys.investorSecret();
     await this.verifySubscriptionEligibility(id, dto);
 
-    const investorSecret = this.signingKeys.investorSecret();
     const nonce = await this.nonceService.next(this.configService.getBondIssuerAddress(), dto.investorAddress);
     const { transactionHash } = await this.contractService.invokeContractMethod(
       this.configService.getBondIssuerAddress(), 'subscribe', investorSecret,
@@ -181,6 +201,10 @@ export class BondsService {
     await this.redis.del(`bond:${id}`);
     await this.holderIndex.recordSubscribe(id, dto.investorAddress);
     this.invalidatePortfolio(dto.investorAddress);
+
+    await this.complianceSnapshots?.capture(`bond:${id}:subscription:${transactionHash}`, 'BOND_SUBSCRIBED', id,
+      { investorAddress: dto.investorAddress, amount: String(dto.amount), tranche: dto.tranche ?? TrancheType.STANDARD,
+        jurisdiction: dto.jurisdiction ?? 'GLOBAL', attestation: dto.attestation?.payload ?? null, transactionHash });
 
     return { bondId: id, investorAddress: dto.investorAddress, amount: toBigIntString(dto.amount), transactionHash: transactionHash || '' };
   }
@@ -284,17 +308,72 @@ export class BondsService {
     };
   }
 
-  async distributeCoupon(id: number, dto: DistributeCouponDto): Promise<CouponDistributionResponse> {
+  /** Maximum batch size per transaction to guarantee staying within Soroban CPU/resource limits. */
+  static readonly MAX_SAFE_BATCH_SIZE = 50;
+
+  async getCouponBatchStatus(bondId: number, periodIndex: number): Promise<CouponBatchStatusResponse> {
+    const holderAddresses = await this.holderIndex.getHoldersForCoupon(bondId, { requireFresh: false });
+    const totalHolders = holderAddresses.length;
+
+    try {
+      const infoRaw = await this.contractService.simulateCall({
+        contractAddress: this.configService.getCouponEngineAddress(),
+        method: 'get_period_info',
+        args: [
+          nativeToScVal(BigInt(bondId), { type: 'u64' }),
+          nativeToScVal(periodIndex, { type: 'u32' }),
+        ],
+      });
+      const info = scValToNative(infoRaw) as any[];
+      // PeriodInfo: [period_index, start_time, end_time, total_credits_earned, distributed, report_id, undistributed]
+      const totalCreditsEarned = toBigIntString(info?.[3] ?? 0);
+      const distributed = Boolean(info?.[4]);
+      const undistributed = toBigIntString(info?.[6] ?? 0);
+      const cursor = distributed ? totalHolders : 0;
+
+      return {
+        bondId,
+        periodIndex,
+        cursor,
+        totalHolders,
+        distributed,
+        totalCreditsEarned,
+        undistributed,
+        remainingHolders: Math.max(0, totalHolders - cursor),
+      };
+    } catch {
+      return {
+        bondId,
+        periodIndex,
+        cursor: 0,
+        totalHolders,
+        distributed: false,
+        totalCreditsEarned: '0',
+        undistributed: '0',
+        remainingHolders: totalHolders,
+      };
+    }
+  }
+
+  async distributeCouponBatch(
+    id: number,
+    dto: DistributeCouponBatchDto,
+  ): Promise<CouponBatchDistributionResponse> {
     const adminSecret = this.getAdminSecret();
     const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
     const nonce = await this.nonceService.next(this.configService.getCouponEngineAddress(), adminAddress);
 
+    if (dto.limit > 100) {
+      throw new BadRequestException('Batch limit exceeds maximum allowed limit of 100');
+    }
+
     const holderAddresses = await this.holderIndex.getHoldersForCoupon(id, { requireFresh: true });
-    // Challenge linkage (#oracle-challenge): a coupon pays out on the carbon
-    // data in the referenced oracle report. If that report is Challenged or
-    // Rejected, the data is disputed and must not be paid on, so block before
-    // any contract call is made. The oracle dependency is optional so the bond
-    // module keeps working where the oracle module is not wired in.
+    if (dto.offset > holderAddresses.length) {
+      throw new BadRequestException(
+        `Batch offset ${dto.offset} exceeds total holder count ${holderAddresses.length}`,
+      );
+    }
+
     if (this.oracleService) {
       const report = await this.oracleService.getReport(dto.reportId);
       if (report.status === ReportStatus.Challenged) {
@@ -308,8 +387,114 @@ export class BondsService {
       }
     }
 
-    const { result } = await this.contractService.invokeContractMethod(
-      this.configService.getCouponEngineAddress(), 'distribute_coupon', adminSecret,
+    const effectiveLimit = Math.min(dto.limit, holderAddresses.length - dto.offset);
+
+    const { result, transactionHash } = await this.contractService.invokeContractMethod(
+      this.configService.getCouponEngineAddress(),
+      'distribute_coupon_batch',
+      adminSecret,
+      [
+        Address.fromString(adminAddress).toScVal(),
+        nativeToScVal(BigInt(id), { type: 'u64' }),
+        nativeToScVal(dto.periodIndex, { type: 'u32' }),
+        xdr.ScVal.scvVec(holderAddresses.map((h) => Address.fromString(h).toScVal())),
+        nativeToScVal(BigInt(dto.reportId), { type: 'u64' }),
+        nativeToScVal(dto.offset, { type: 'u32' }),
+        nativeToScVal(effectiveLimit, { type: 'u32' }),
+        nativeToScVal(BigInt(nonce), { type: 'u64' }),
+      ],
+      adminAddress,
+    );
+
+    const parsed = scValToNative(result) as any[];
+    const processedCredits = toBigIntString(parsed?.[2] ?? 0);
+    const newCursor = dto.offset + effectiveLimit;
+    const batchComplete = newCursor >= holderAddresses.length;
+
+    if (batchComplete) {
+      await this.complianceSnapshots?.capture(
+        `bond:${id}:coupon:${dto.periodIndex}`,
+        'COUPON_DISTRIBUTED',
+        id,
+        {
+          periodIndex: dto.periodIndex,
+          reportId: dto.reportId,
+          holderAddresses,
+          totalCredits: processedCredits,
+          transactionHash,
+        },
+      );
+    }
+
+    return {
+      bondId: id,
+      periodIndex: dto.periodIndex,
+      offset: dto.offset,
+      limit: effectiveLimit,
+      processedCount: effectiveLimit,
+      cursor: newCursor,
+      batchComplete,
+      totalCredits: processedCredits,
+      transactionHash: transactionHash ?? '',
+    };
+
+  }
+
+  async distributeCoupon(id: number, dto: DistributeCouponDto): Promise<CouponDistributionResponse> {
+    const adminSecret = this.getAdminSecret();
+    const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
+
+    const holderAddresses = await this.holderIndex.getHoldersForCoupon(id, { requireFresh: true });
+
+    if (this.oracleService) {
+      const report = await this.oracleService.getReport(dto.reportId);
+      if (report.status === ReportStatus.Challenged) {
+        throw new BadRequestException(
+          `Cannot distribute coupon: report ${report.id} is currently Challenged. ` +
+            'Resolve the challenge before distributing.',
+        );
+      }
+      if (report.status === ReportStatus.Rejected) {
+        throw new BadRequestException(`Cannot distribute coupon: report ${report.id} was Rejected.`);
+      }
+    }
+
+    if (holderAddresses.length > BondsService.MAX_SAFE_BATCH_SIZE) {
+      let offset = 0;
+      let totalCredits = 0n;
+      let lastTxHash = '';
+
+      while (offset < holderAddresses.length) {
+        const batchLimit = Math.min(
+          BondsService.MAX_SAFE_BATCH_SIZE,
+          holderAddresses.length - offset,
+        );
+        const batchResult = await this.distributeCouponBatch(id, {
+          periodIndex: dto.periodIndex,
+          reportId: dto.reportId,
+          offset,
+          limit: batchLimit,
+        });
+
+        offset = batchResult.cursor;
+        lastTxHash = batchResult.transactionHash;
+        totalCredits = BigInt(batchResult.totalCredits);
+      }
+
+      return {
+        bondId: id,
+        periodIndex: dto.periodIndex,
+        totalCredits: totalCredits.toString(),
+        holderCount: holderAddresses.length,
+      };
+    }
+
+    const nonce = await this.nonceService.next(this.configService.getCouponEngineAddress(), adminAddress);
+
+    const { result, transactionHash } = await this.contractService.invokeContractMethod(
+      this.configService.getCouponEngineAddress(),
+      'distribute_coupon',
+      adminSecret,
       [
         Address.fromString(adminAddress).toScVal(),
         nativeToScVal(BigInt(id), { type: 'u64' }),
@@ -321,6 +506,18 @@ export class BondsService {
     );
 
     const parsed = scValToNative(result) as any[];
+    await this.complianceSnapshots?.capture(
+      `bond:${id}:coupon:${dto.periodIndex}`,
+      'COUPON_DISTRIBUTED',
+      id,
+      {
+        periodIndex: dto.periodIndex,
+        reportId: dto.reportId,
+        holderAddresses,
+        totalCredits: toBigIntString(parsed?.[2] ?? 0),
+        transactionHash,
+      },
+    );
     return {
       bondId: id,
       periodIndex: dto.periodIndex,
@@ -328,6 +525,7 @@ export class BondsService {
       holderCount: Number(parsed?.[3] ?? 0),
     };
   }
+
 
   async claimCredits(id: number, dto: ClaimCreditsDto): Promise<ClaimCreditsResponse> {
     const investorSecret = this.signingKeys.investorSecret();
@@ -449,6 +647,7 @@ export class BondsService {
     return out;
   }
 
+
   /**
    * Itemized claimable-credit provenance for a single holder on a single bond
    * (issue #156). Surfaces every period/report/type line so the UI can group
@@ -473,13 +672,38 @@ export class BondsService {
       args: [nativeToScVal(BigInt(bondId), { type: 'u64' }), Address.fromString(address).toScVal()],
     });
 
-    const raw = scValToNative(scVal);
-    const details = Array.isArray(raw)
-      ? raw.map((entry) => decodeClaimableCreditDetail(entry))
-      : [];
+    const nativeResult = scValToNative(scVal) as any[];
+    if (!nativeResult || !nativeResult.length) {
+      return { bondId, address, total: '0', details: [] };
+    }
 
-    const total = details.reduce((sum, line) => sum + BigInt(line.amount), 0n);
-    return { bondId, address, total: total.toString(), details };
+    let total = 0n;
+    const details = [];
+
+    for (const item of nativeResult) {
+      const periodIndex = Number(item.period_index ?? item[0] ?? 0);
+      const reportId = Number(item.report_id ?? item[1] ?? 0);
+      const startTime = Number(item.start_time ?? item[2] ?? 0);
+      const endTime = Number(item.end_time ?? item[3] ?? 0);
+      const creditType = String(item.credit_type ?? item[4] ?? '');
+      const amount = BigInt(item.amount ?? item[5] ?? 0);
+      details.push({
+        periodIndex,
+        reportId,
+        startTime,
+        endTime,
+        creditType,
+        amount: amount.toString(),
+      });
+      total += amount;
+    }
+
+    return {
+      bondId,
+      address,
+      total: total.toString(),
+      details,
+    };
   }
 
   /**
@@ -558,19 +782,110 @@ export class BondsService {
     const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
     const nonce = await this.nonceService.next(this.configService.getBondIssuerAddress(), adminAddress);
 
+    let transactionHash: string | undefined;
     try {
-      await this.contractService.invokeContractMethod(
+      ({ transactionHash } = await this.contractService.invokeContractMethod(
         this.configService.getBondIssuerAddress(), 'mature_bond', adminSecret,
         [Address.fromString(adminAddress).toScVal(), nativeToScVal(BigInt(id), { type: 'u64' })],
         adminAddress,
-      );
+      ));
     } catch (error) {
       throw this.mapBondError(error, id);
     }
 
     await this.redis.del(`bond:${id}`);
     await this.redis.delPattern('portfolio:*').catch(() => undefined);
-    return this.buildBondResponse(id);
+    const bond = await this.buildBondResponse(id);
+    await this.complianceSnapshots?.capture(`bond:${id}:matured`, 'BOND_MATURED', id,
+      { bond, transactionHash });
+    return bond;
+  }
+
+  async redeem(id: number, dto: RedeemBondDto): Promise<RedeemResponse> {
+    const investorSecret = this.signingKeys.investorSecret();
+    const issuer = this.configService.getBondIssuerAddress();
+    const nonce = await this.nonceService.next(issuer, dto.investorAddress);
+    // #644: `redeem` has no on-chain duplicate guard, so a blind retry after an
+    // in-doubt timeout could redeem twice. Snapshot the holder's contract
+    // nonce first; it advances only when a redeem is actually applied.
+    const nonceBefore = await this.readContractNonce(issuer, dto.investorAddress);
+
+    let transactionHash: string | undefined;
+    let reconciled = false;
+    try {
+      ({ transactionHash } = await this.contractService.invokeContractMethod(
+        issuer, 'redeem', investorSecret,
+        [
+          Address.fromString(dto.investorAddress).toScVal(),
+          nativeToScVal(BigInt(id), { type: 'u64' }),
+          nativeToScVal(BigInt(dto.amount), { type: 'i128' }),
+        ],
+        dto.investorAddress,
+      ));
+    } catch (error) {
+      if (!(error instanceof GatewayTimeoutException)) {
+        throw this.mapBondError(error, id);
+      }
+      const outcome = await this.reconcileInDoubt(issuer, dto.investorAddress, nonceBefore);
+      if (outcome === 'not_applied') {
+        throw new ServiceUnavailableException(
+          'Redemption was not applied on-ledger after a network timeout; it is safe to retry.',
+        );
+      }
+      if (outcome === 'unknown') {
+        // Cannot prove either way: keep the 504 so the caller reconciles
+        // (GET holdings) before retrying, rather than risk a double redeem.
+        this.logger.error(`Redemption for bond ${id} by ${dto.investorAddress} is in-doubt and could not be reconciled`);
+        throw error;
+      }
+      reconciled = true;
+      this.logger.warn(`Redemption for bond ${id} by ${dto.investorAddress} confirmed applied after timeout`);
+    }
+
+    this.invalidatePortfolio(dto.investorAddress);
+    await this.redis.del(`bond:${id}`);
+
+    return {
+      bondId: id,
+      investorAddress: dto.investorAddress,
+      amount: toBigIntString(dto.amount),
+      transactionHash: transactionHash || '',
+      status: 'Redeemed',
+      ...(reconciled ? { reconciled: true } : {}),
+    };
+  }
+
+  /** Reads a holder's replay-protection nonce from a contract; undefined if unreadable. */
+  private async readContractNonce(contractAddress: string, holder: string): Promise<number | undefined> {
+    try {
+      const value = await this.contractService.simulateCall({
+        contractAddress,
+        method: 'get_nonce',
+        args: [Address.fromString(holder).toScVal()],
+      });
+      const nonce = Number(scValToNative(value));
+      return Number.isSafeInteger(nonce) ? nonce : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Decides whether a timed-out call was applied by comparing the holder's
+   * contract nonce before and after (#644). Soroban reverts failed calls
+   * entirely, so the nonce advances only on success; the NonceService lock
+   * serialises this API's calls per holder, so no other API call can have
+   * advanced it in between.
+   */
+  private async reconcileInDoubt(
+    contractAddress: string,
+    holder: string,
+    nonceBefore: number | undefined,
+  ): Promise<'applied' | 'not_applied' | 'unknown'> {
+    if (nonceBefore === undefined) return 'unknown';
+    const nonceAfter = await this.readContractNonce(contractAddress, holder);
+    if (nonceAfter === undefined) return 'unknown';
+    return nonceAfter > nonceBefore ? 'applied' : 'not_applied';
   }
 
   private encodeBondConfig(dto: CreateBondDto): xdr.ScVal {
@@ -649,7 +964,11 @@ export class BondsService {
       if (code === BOND_ERROR_CODE.BondNotFound) {
         return new BadRequestException(`Bond ${bondId} not found`);
       }
-      return new BadRequestException(error.detail || String(error.message));
+      // Preserve the ContractException (itself a 400) so the stable code and
+      // its retry classification reach API consumers (#641). Re-wrapping it
+      // in a plain BadRequestException used to collapse e.g.
+      // BOND_REDEMPTION_UNDERFUNDED into a generic VALIDATION_FAILED.
+      return error;
     }
 
     if (error instanceof Error) {

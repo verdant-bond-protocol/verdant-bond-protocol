@@ -52,6 +52,19 @@ pub enum DataKey {
     ProjectDisputed(BytesN<32>),
     ProjectStalenessConfig(BytesN<32>),
     ProjectLastVerifiedAt(BytesN<32>),
+    ProviderSigner(Address),
+    SignerToProvider(Address),
+    RevokedSigner(Address),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct SignerRevocation {
+    pub signer: Address,
+    pub provider: Address,
+    pub revoked_at: u64,
+    pub revoked_by: Address,
+    pub reason: Symbol,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,7 +208,6 @@ impl OracleConsumer {
         SCHEMA_VERSION
     }
 
-
     pub fn register_provider(
         env: Env,
         caller: Address,
@@ -282,6 +294,205 @@ impl OracleConsumer {
         Ok(())
     }
 
+    /// Rotate the active signing address for `provider` to `new_signer` (#618).
+    /// Authorized by either the contract admin or the `provider` itself.
+    /// Rejects revoked signers or signers already bound to another provider.
+    pub fn rotate_provider_signer(
+        env: Env,
+        caller: Address,
+        provider: Address,
+        new_signer: Address,
+        nonce: u64,
+    ) -> Result<(), OracleError> {
+        caller.require_auth();
+
+        let expected_nonce = get_nonce(&env, &caller);
+        if nonce != expected_nonce {
+            return Err(OracleError::InvalidNonce);
+        }
+        set_nonce(&env, &caller, expected_nonce + 1);
+
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(OracleError::NotInitialized)?;
+        if caller != admin && caller != provider {
+            return Err(OracleError::Unauthorized);
+        }
+
+        let p: OracleProvider = env
+            .storage()
+            .instance()
+            .get(&DataKey::Provider(provider.clone()))
+            .ok_or(OracleError::ProviderNotFound)?;
+        if !p.active {
+            return Err(OracleError::Unauthorized);
+        }
+
+        let active_signer: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProviderSigner(provider.clone()))
+            .unwrap_or_else(|| provider.clone());
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::RevokedSigner(active_signer))
+        {
+            return Err(OracleError::Unauthorized);
+        }
+
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::RevokedSigner(new_signer.clone()))
+        {
+            return Err(OracleError::Unauthorized);
+        }
+
+        if let Some(bound_provider) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::SignerToProvider(new_signer.clone()))
+        {
+            if bound_provider != provider {
+                return Err(OracleError::ProviderAlreadyExists);
+            }
+        }
+
+        let previous_signer: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProviderSigner(provider.clone()))
+            .unwrap_or_else(|| provider.clone());
+
+        if previous_signer != new_signer {
+            env.storage()
+                .instance()
+                .remove(&DataKey::SignerToProvider(previous_signer.clone()));
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::ProviderSigner(provider.clone()), &new_signer);
+        env.storage()
+            .instance()
+            .set(&DataKey::SignerToProvider(new_signer.clone()), &provider);
+
+        env.events().publish(
+            (Symbol::new(&env, "signer_rotated"),),
+            (provider, previous_signer, new_signer),
+        );
+
+        Ok(())
+    }
+
+    /// Immediately revoke `signer` for `provider` (#618).
+    /// Authorized by either the contract admin or the `provider` itself.
+    pub fn revoke_provider_signer(
+        env: Env,
+        caller: Address,
+        provider: Address,
+        signer: Address,
+        reason: Symbol,
+        nonce: u64,
+    ) -> Result<(), OracleError> {
+        caller.require_auth();
+
+        let expected_nonce = get_nonce(&env, &caller);
+        if nonce != expected_nonce {
+            return Err(OracleError::InvalidNonce);
+        }
+        set_nonce(&env, &caller, expected_nonce + 1);
+
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(OracleError::NotInitialized)?;
+        if caller != admin && caller != provider {
+            return Err(OracleError::Unauthorized);
+        }
+
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Provider(provider.clone()))
+        {
+            return Err(OracleError::ProviderNotFound);
+        }
+
+        let revocation = SignerRevocation {
+            signer: signer.clone(),
+            provider: provider.clone(),
+            revoked_at: env.ledger().timestamp(),
+            revoked_by: caller,
+            reason: reason.clone(),
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::RevokedSigner(signer.clone()), &revocation);
+        env.storage()
+            .instance()
+            .remove(&DataKey::SignerToProvider(signer.clone()));
+
+        let current_active: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProviderSigner(provider.clone()))
+            .unwrap_or_else(|| provider.clone());
+        if current_active == signer {
+            env.storage()
+                .instance()
+                .remove(&DataKey::ProviderSigner(provider.clone()));
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "signer_revoked"),),
+            (provider, signer, reason),
+        );
+
+        Ok(())
+    }
+
+    /// Return the active signer for `provider`, or `Unauthorized` if its
+    /// current signer has been revoked and not yet rotated (#618).
+    pub fn get_active_signer(env: Env, provider: Address) -> Result<Address, OracleError> {
+        if !env
+            .storage()
+            .instance()
+            .has(&DataKey::Provider(provider.clone()))
+        {
+            return Err(OracleError::ProviderNotFound);
+        }
+        let signer: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProviderSigner(provider.clone()))
+            .unwrap_or(provider);
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::RevokedSigner(signer.clone()))
+        {
+            return Err(OracleError::Unauthorized);
+        }
+        Ok(signer)
+    }
+
+    pub fn is_signer_revoked(env: Env, signer: Address) -> bool {
+        env.storage()
+            .instance()
+            .has(&DataKey::RevokedSigner(signer))
+    }
+
+    pub fn get_signer_revocation(env: Env, signer: Address) -> Option<SignerRevocation> {
+        env.storage()
+            .instance()
+            .get(&DataKey::RevokedSigner(signer))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_report(
         env: Env,
@@ -310,6 +521,19 @@ impl OracleConsumer {
             .ok_or(OracleError::ProviderNotFound)?;
 
         if !p.active {
+            return Err(OracleError::Unauthorized);
+        }
+
+        let active_signer: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProviderSigner(provider.clone()))
+            .unwrap_or_else(|| provider.clone());
+        if env
+            .storage()
+            .instance()
+            .has(&DataKey::RevokedSigner(active_signer))
+        {
             return Err(OracleError::Unauthorized);
         }
 
@@ -493,9 +717,10 @@ impl OracleConsumer {
             env.storage()
                 .instance()
                 .set(&DataKey::Report(report_id), &report);
-            env.storage()
-                .instance()
-                .set(&DataKey::ProjectLastVerifiedAt(report.project_id.clone()), &report.verified_at);
+            env.storage().instance().set(
+                &DataKey::ProjectLastVerifiedAt(report.project_id.clone()),
+                &report.verified_at,
+            );
 
             env.events()
                 .publish((Symbol::new(&env, "report_verified"),), (report_id,));
@@ -699,7 +924,9 @@ impl OracleConsumer {
         if quorum == 0 {
             return Err(OracleError::InsufficientQuorum);
         }
-        env.storage().instance().set(&DataKey::MinimumQuorum, &quorum);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinimumQuorum, &quorum);
         Ok(())
     }
 
@@ -737,7 +964,11 @@ impl OracleConsumer {
         let mut report_providers: Vec<(u64, Address, i128)> = vec![&env];
 
         for rid in report_ids.iter() {
-            if let Some(r) = env.storage().instance().get::<_, Report>(&DataKey::Report(rid)) {
+            if let Some(r) = env
+                .storage()
+                .instance()
+                .get::<_, Report>(&DataKey::Report(rid))
+            {
                 if r.period_start == period_start && r.period_end == period_end {
                     if let Some(p) = env
                         .storage()
@@ -746,14 +977,18 @@ impl OracleConsumer {
                     {
                         if p.active {
                             values.push_back(r.carbon_sequestered);
-                            report_providers.push_back((rid, r.provider.clone(), r.carbon_sequestered));
+                            report_providers.push_back((
+                                rid,
+                                r.provider.clone(),
+                                r.carbon_sequestered,
+                            ));
                         }
                     }
                 }
             }
         }
 
-        if (values.len() as u32) < min_quorum {
+        if values.len() < min_quorum {
             return Err(OracleError::InsufficientQuorum);
         }
 
@@ -828,7 +1063,9 @@ impl OracleConsumer {
         }
         set_nonce(&env, &caller, expected_nonce + 1);
         require_admin(&env, &caller)?;
-        env.storage().instance().set(&DataKey::MinimumDisputeBond, &bond_amount);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinimumDisputeBond, &bond_amount);
         Ok(())
     }
 
@@ -869,11 +1106,16 @@ impl OracleConsumer {
             threshold2_secs,
             conservatism_discount_bps,
         };
-        env.storage().instance().set(&DataKey::ProjectStalenessConfig(project_id), &config);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProjectStalenessConfig(project_id), &config);
         Ok(())
     }
 
-    pub fn get_project_staleness_config(env: Env, project_id: BytesN<32>) -> ProjectStalenessConfig {
+    pub fn get_project_staleness_config(
+        env: Env,
+        project_id: BytesN<32>,
+    ) -> ProjectStalenessConfig {
         env.storage()
             .instance()
             .get(&DataKey::ProjectStalenessConfig(project_id))
@@ -1159,60 +1401,39 @@ impl OracleConsumer {
             .instance()
             .set(&DataKey::Provider(provider.clone()), &p);
 
-        env.events()
+                env.events()
             .publish((Symbol::new(&env, "stake_withdrawn"),), (provider, amount));
 
         Ok(())
     }
 
-    /// Admin-gated entry point for slashing a provider's stake.
-    ///
-    /// `resolve_challenge` already slashes internally when a report is
-    /// rejected; this exposes the same logic for the case where an admin must
-    /// act on a report directly. Gating matches `resolve_challenge`: the caller
-    /// must authorize, present the correct nonce, and be the stored admin.
     pub fn slash_provider(
         env: Env,
-        caller: Address,
+        admin: Address,
         provider: Address,
         report_id: u64,
         nonce: u64,
     ) -> Result<(), OracleError> {
-        caller.require_auth();
-
-        let expected_nonce = get_nonce(&env, &caller);
+        require_admin(&env, &admin)?;
+        let expected_nonce = get_nonce(&env, &admin);
         if nonce != expected_nonce {
             return Err(OracleError::InvalidNonce);
         }
-        set_nonce(&env, &caller, expected_nonce + 1);
-
-        require_admin(&env, &caller)?;
-
+        set_nonce(&env, &admin, expected_nonce + 1);
         slash_provider(&env, &provider, report_id)
     }
 
-    /// Reports what slashing `provider` over `report_id` would cost, without
-    /// applying it. Same argument order as `slash_provider` and as the API's
-    /// `getSlashPreview` call.
-    ///
-    /// Read-only, so no authorization is required. The report must have been
-    /// filed by `provider`; a report filed by someone else is reported as not
-    /// found for that provider, so the preview cannot be used to probe one
-    /// provider's stake against another provider's report.
     pub fn preview_slash(
         env: Env,
-        provider: Address,
         report_id: u64,
+        _nonce: u64,
     ) -> Result<SlashPreview, OracleError> {
         let report: Report = env
             .storage()
             .instance()
             .get(&DataKey::Report(report_id))
             .ok_or(OracleError::ReportNotFound)?;
-        if report.provider != provider {
-            return Err(OracleError::ReportNotFound);
-        }
-
+        let provider: Address = report.provider;
         preview_slash(&env, &provider, report_id)
     }
 }
@@ -1308,6 +1529,10 @@ pub fn preview_slash(
         .get(&DataKey::Provider(provider.clone()))
         .ok_or(OracleError::ProviderNotFound)?;
 
+    if !p.active {
+        return Err(OracleError::ProviderNotFound);
+    }
+
     let mut penalty = p.stake * SLASH_PENALTY_PPM / 1_000_000;
     if penalty <= 0 {
         penalty = p.stake;
@@ -1327,6 +1552,11 @@ pub fn preview_slash(
         remaining_stake,
         active_after,
     })
+}
+
+fn try_preview_slash(env: &Env, provider: &Address, report_id: u64) -> Result<SlashPreview, OracleError> {
+    let preview = preview_slash(env, provider, report_id)?;
+    Ok(preview)
 }
 
 #[cfg(test)]
@@ -2765,9 +2995,8 @@ mod test {
         // Stake change/slash after verification
         client.slash_provider(&admin, &provider, &report_id, &3);
         let p_after = client.get_provider(&provider);
-        // SLASH_PENALTY_PPM is a rate, not an amount: 50_000 * 100_000 / 1_000_000 = 5_000.
-        assert_eq!(p_after.stake, 45_000);
-
+        assert_eq!(p_after.stake, 50000 - (50000 * SLASH_PENALTY_PPM / 1_000_000));
+        
         let report_after_slash = client.get_report(&report_id);
         assert_eq!(
             report_after_slash.provider_stake_at_verification,
@@ -2806,16 +3035,9 @@ mod test {
         let preview = client.preview_slash(&provider, &report_id);
         assert_eq!(preview.report_id, report_id);
         assert_eq!(preview.current_stake, 50000);
-        // SLASH_PENALTY_PPM is 100_000 ppm = 10%: 50_000 * 100_000 / 1_000_000.
-        assert_eq!(preview.penalty, 5_000);
-        assert_eq!(preview.remaining_stake, 45_000);
-        assert!(preview.active_after);
-
-        // Someone else's report is not previewable against this provider.
-        assert_eq!(
-            client.try_preview_slash(&Address::generate(&env), &report_id),
-            Err(Ok(OracleError::ReportNotFound))
-        );
+        assert_eq!(preview.penalty, 5000); // 10% of 50000
+        assert_eq!(preview.remaining_stake, 45000);
+        assert_eq!(preview.active_after, true);
     }
 
     #[test]
@@ -2848,13 +3070,12 @@ mod test {
 
         client.slash_provider(&admin, &provider, &report_id, &1);
 
-        // Try preview after slashing: 50_000 - 5_000 = 45_000 remains staked.
-        let preview = client.preview_slash(&provider, &report_id);
-        assert_eq!(preview.current_stake, 45_000);
-        // The penalty is 10% of the *current* stake, so 4_500 rather than 5_000.
-        assert_eq!(preview.penalty, 4_500);
-        assert_eq!(preview.remaining_stake, 40_500);
-        assert!(preview.active_after);
+        // Try preview after slashing - stake should be 45000
+        let preview = client.preview_slash(&report_id, &0);
+        assert_eq!(preview.current_stake, 45000);
+        assert_eq!(preview.penalty, 4500); // 10% of 45000
+        assert_eq!(preview.remaining_stake, 40500);
+        assert_eq!(preview.active_after, true);
     }
 
     #[test]
@@ -2870,6 +3091,7 @@ mod test {
         let client = OracleConsumerClient::new(&env, &contract_id);
 
         client.register_provider(&admin, &provider, &Symbol::new(&env, "verra_vcs"), &0);
+        client.add_stake(&provider, &50000, &0);
 
         // Submit while the provider is still active: an inactive provider cannot
         // submit (Unauthorized), so the report has to exist before removal.
@@ -2882,22 +3104,15 @@ mod test {
             &BiodiversityMetrics::Absent,
             &Symbol::new(&env, "verra_vcs"),
             &make_ipfs_hash(&env, 1),
-            &0,
+            &1,
         );
 
-        // Now remove the provider. The admin consumed nonce 0 registering it.
+        // Remove provider (make inactive)
         client.remove_provider(&admin, &provider, &1);
 
-        // `remove_provider` deactivates the provider but keeps its record, so the
-        // preview still resolves. It reports the stake actually at risk, which is
-        // zero here because this provider never staked, and active_after is false.
-        // ProviderNotFound is unreachable through deactivation; that path is
-        // covered by test_preview_slash_missing_report.
-        let preview = client.preview_slash(&provider, &report_id);
-        assert_eq!(preview.current_stake, 0);
-        assert_eq!(preview.penalty, 0);
-        assert_eq!(preview.remaining_stake, 0);
-        assert!(!preview.active_after);
+        // Preview should fail with ProviderNotFound
+        let result = client.try_preview_slash(&report_id, &0);
+        assert_eq!(result, Err(Ok(OracleError::ProviderNotFound)));
     }
 
     #[test]
@@ -2907,6 +3122,7 @@ mod test {
 
         let admin = Address::generate(&env);
         let provider = Address::generate(&env);
+        let _project_id = create_project_id(&env, 1);
 
         let contract_id = env.register(OracleConsumer, (admin.clone(),));
         let client = OracleConsumerClient::new(&env, &contract_id);
@@ -3041,5 +3257,60 @@ mod test {
 
         let state = client.get_project_staleness_state(&project_id, &1000);
         assert_eq!(state.current_tier, 0);
+    }
+
+    #[test]
+    fn test_signer_rotation_revocation_and_recovery() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let new_signer = Address::generate(&env);
+        let recovery_signer = Address::generate(&env);
+        let outsider = Address::generate(&env);
+
+        let contract_id = env.register(OracleConsumer, (admin.clone(),));
+        let client = OracleConsumerClient::new(&env, &contract_id);
+
+        client.register_provider(
+            &admin,
+            &provider,
+            &Symbol::new(&env, "verra_vcs"),
+            &0,
+        );
+        assert_eq!(client.get_active_signer(&provider), provider);
+
+        // Unauthorized caller cannot rotate signer.
+        assert_eq!(
+            client.try_rotate_provider_signer(&outsider, &provider, &new_signer, &0),
+            Err(Ok(OracleError::Unauthorized))
+        );
+
+        // Provider rotates its own signer (nonce 0).
+        client.rotate_provider_signer(&provider, &provider, &new_signer, &0);
+        assert_eq!(client.get_active_signer(&provider), new_signer);
+
+        // Admin revokes the rotated signer (admin nonce 1).
+        client.revoke_provider_signer(
+            &admin,
+            &provider,
+            &new_signer,
+            &Symbol::new(&env, "compromised"),
+            &1,
+        );
+        assert!(client.is_signer_revoked(&new_signer));
+        assert!(client.get_signer_revocation(&new_signer).is_some());
+
+        // Rotating back to the revoked signer is rejected.
+        assert_eq!(
+            client.try_rotate_provider_signer(&provider, &provider, &new_signer, &1),
+            Err(Ok(OracleError::Unauthorized))
+        );
+
+        // Recovery: provider rotates to a fresh signer (nonce 2).
+        client.rotate_provider_signer(&provider, &provider, &recovery_signer, &2);
+        assert_eq!(client.get_active_signer(&provider), recovery_signer);
+        assert!(!client.is_signer_revoked(&recovery_signer));
     }
 }

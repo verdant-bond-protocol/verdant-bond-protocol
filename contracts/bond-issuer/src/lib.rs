@@ -1,9 +1,13 @@
 #![no_std]
 #![allow(deprecated)]
 use nbbs_shared::{BondConfig, BondError, BondStatus, CreditType, RedemptionCoverage};
-use soroban_sdk::{contract, contractimpl, contracttype, vec, Address, Env, IntoVal, Symbol};
+use soroban_sdk::{BytesN, Vec, contract, contractimpl, contracttype, vec, Address, Env, IntoVal, Symbol};
 
 pub const MAX_SUPPLY: i128 = 1_000_000_000_000_000_000;
+mod redemption_queue;
+mod subscription_auction;
+pub use subscription_auction::{AuctionConfig, AuctionOrder, AuctionState};
+pub use redemption_queue::{RedemptionBudget, RedemptionRequest};
 
 /// Issue #188: versioned-interface convention. Bump on a breaking storage
 /// layout or interface change; see docs/upgrade-migrations.md.
@@ -12,14 +16,39 @@ pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Clone)]
 #[contracttype]
 pub enum DataKey {
+    CommittedRanges(BytesN<32>, u64),
     Admin,
     BondConfig(u64),
     BondState(u64),
     HolderBalance(u64, Address),
+    BalanceVersion(u64),
+    HolderCheckpointCount(u64, Address),
+    HolderCheckpoint(u64, Address, u32),
+    SupplyCheckpointCount(u64),
+    SupplyCheckpoint(u64, u32),
     RedemptionPool(u64),
     BondCount,
     Nonce(Address),
     ProjectRegistry,
+    RedemptionBudget(u64),
+    RedemptionCycle(u64),
+    RedemptionHead(u64),
+    RedemptionTail(u64),
+    RedemptionRequest(u64, u64),
+    RedemptionId(u64, Address, BytesN<32>),
+    RedemptionReserved(u64, Address),
+    TransferBlocked(Address),
+    // Two-step ownership transfer (#416): proposed new admin address and the
+    // ledger sequence at which the proposal expires.
+    PendingAdmin,
+    PendingAdminExpiry,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct SerialRange {
+    pub start: i128,
+    pub end: i128,
 }
 
 #[derive(Clone, Debug)]
@@ -35,11 +64,21 @@ pub struct BondState {
 pub struct PreviewSubscription {
     pub remaining_supply: i128,
     pub requested_amount: i128,
-    /// Discriminant of the `BondError` the caller would hit, if any.
-    /// Held as the raw code rather than `Option<BondError>`: `#[contracterror]`
-    /// types do not implement `SorobanArbitrary`, so embedding one in a
-    /// `#[contracttype]` fails to compile once `testutils` is enabled.
     pub expected_failure: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct BalanceCheckpoint {
+    pub version: u64,
+    pub balance: i128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct SupplyCheckpoint {
+    pub version: u64,
+    pub total_subscribed: i128,
 }
 
 fn require_admin(env: &Env, caller: &Address) -> Result<(), BondError> {
@@ -52,6 +91,165 @@ fn require_admin(env: &Env, caller: &Address) -> Result<(), BondError> {
         return Err(BondError::Unauthorized);
     }
     Ok(())
+}
+
+fn advance_balance_version(env: &Env, bond_id: u64) -> Result<u64, BondError> {
+    let current: u64 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::BalanceVersion(bond_id))
+        .unwrap_or(0);
+    let next = current.checked_add(1).ok_or(BondError::Overflow)?;
+    env.storage()
+        .persistent()
+        .set(&DataKey::BalanceVersion(bond_id), &next);
+    Ok(next)
+}
+
+fn append_holder_checkpoint(
+    env: &Env,
+    bond_id: u64,
+    holder: &Address,
+    version: u64,
+    previous_balance: i128,
+    balance: i128,
+) -> Result<(), BondError> {
+    let count_key = DataKey::HolderCheckpointCount(bond_id, holder.clone());
+    let mut index: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    if index == 0 {
+        env.storage().persistent().set(
+            &DataKey::HolderCheckpoint(bond_id, holder.clone(), 0),
+            &BalanceCheckpoint {
+                version: 0,
+                balance: previous_balance,
+            },
+        );
+        index = 1;
+    }
+    env.storage().persistent().set(
+        &DataKey::HolderCheckpoint(bond_id, holder.clone(), index),
+        &BalanceCheckpoint { version, balance },
+    );
+    env.storage().persistent().set(
+        &count_key,
+        &index.checked_add(1).ok_or(BondError::Overflow)?,
+    );
+    Ok(())
+}
+
+fn append_supply_checkpoint(
+    env: &Env,
+    bond_id: u64,
+    version: u64,
+    previous_total_subscribed: i128,
+    total_subscribed: i128,
+) -> Result<(), BondError> {
+    let count_key = DataKey::SupplyCheckpointCount(bond_id);
+    let mut index: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    if index == 0 {
+        env.storage().persistent().set(
+            &DataKey::SupplyCheckpoint(bond_id, 0),
+            &SupplyCheckpoint {
+                version: 0,
+                total_subscribed: previous_total_subscribed,
+            },
+        );
+        index = 1;
+    }
+    env.storage().persistent().set(
+        &DataKey::SupplyCheckpoint(bond_id, index),
+        &SupplyCheckpoint {
+            version,
+            total_subscribed,
+        },
+    );
+    env.storage().persistent().set(
+        &count_key,
+        &index.checked_add(1).ok_or(BondError::Overflow)?,
+    );
+    Ok(())
+}
+
+fn holder_balance_at_version(
+    env: &Env,
+    bond_id: u64,
+    holder: &Address,
+    version: u64,
+) -> Result<i128, BondError> {
+    let count: u32 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::HolderCheckpointCount(bond_id, holder.clone()))
+        .unwrap_or(0);
+    if count == 0 {
+        return Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::HolderBalance(bond_id, holder.clone()))
+            .unwrap_or(0));
+    }
+    let mut low = 0u32;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let checkpoint: BalanceCheckpoint = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HolderCheckpoint(bond_id, holder.clone(), middle))
+            .ok_or(BondError::BondNotFound)?;
+        if checkpoint.version <= version {
+            low = middle.checked_add(1).ok_or(BondError::Overflow)?;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 {
+        return Ok(0);
+    }
+    env.storage()
+        .persistent()
+        .get::<_, BalanceCheckpoint>(&DataKey::HolderCheckpoint(bond_id, holder.clone(), low - 1))
+        .map(|checkpoint| checkpoint.balance)
+        .ok_or(BondError::BondNotFound)
+}
+
+fn total_subscribed_at_version(env: &Env, bond_id: u64, version: u64) -> Result<i128, BondError> {
+    let count: u32 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::SupplyCheckpointCount(bond_id))
+        .unwrap_or(0);
+    if count == 0 {
+        let state: BondState = env
+            .storage()
+            .instance()
+            .get(&DataKey::BondState(bond_id))
+            .ok_or(BondError::BondNotFound)?;
+        return Ok(state.total_subscribed);
+    }
+    let mut low = 0u32;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let checkpoint: SupplyCheckpoint = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SupplyCheckpoint(bond_id, middle))
+            .ok_or(BondError::BondNotFound)?;
+        if checkpoint.version <= version {
+            low = middle.checked_add(1).ok_or(BondError::Overflow)?;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 {
+        return Ok(0);
+    }
+    env.storage()
+        .persistent()
+        .get::<_, SupplyCheckpoint>(&DataKey::SupplyCheckpoint(bond_id, low - 1))
+        .map(|checkpoint| checkpoint.total_subscribed)
+        .ok_or(BondError::BondNotFound)
 }
 
 fn consume_nonce(env: &Env, addr: &Address, nonce: u64) -> Result<(), BondError> {
@@ -134,6 +332,109 @@ impl BondIssuer {
             .instance()
             .get(&DataKey::Admin)
             .ok_or(BondError::NotInitialized)
+    }
+
+    // ── Two-step ownership transfer (#416) ───────────────────────────────────
+    //
+    // Replaces the immediate `set_admin` path for production ownership changes.
+    // The current admin proposes a new address; the candidate must explicitly
+    // accept within `ttl_ledgers`; either party can cancel before acceptance.
+    // If the window expires the proposal is treated as absent and a new one
+    // must be raised.
+
+    /// Propose a new admin.  Fails if a non-expired proposal already exists.
+    /// `ttl_ledgers` controls the acceptance window (e.g. 17_280 ≈ 24 h).
+    pub fn propose_admin(
+        env: Env,
+        current_admin: Address,
+        proposed: Address,
+        nonce: u64,
+        ttl_ledgers: u32,
+    ) -> Result<(), BondError> {
+        current_admin.require_auth();
+        consume_nonce(&env, &current_admin, nonce)?;
+        require_admin(&env, &current_admin)?;
+
+        // Block a new proposal while a live one exists.
+        let expiry: Option<u32> = env.storage().instance().get(&DataKey::PendingAdminExpiry);
+        if let Some(exp) = expiry {
+            if env.ledger().sequence() <= exp {
+                return Err(BondError::AdminTransferPending);
+            }
+        }
+
+        let expires_at = env.ledger().sequence().saturating_add(ttl_ledgers);
+        env.storage().instance().set(&DataKey::PendingAdmin, &proposed);
+        env.storage().instance().set(&DataKey::PendingAdminExpiry, &expires_at);
+        env.events().publish(
+            (Symbol::new(&env, "admin_proposed"),),
+            (current_admin, proposed, expires_at),
+        );
+        Ok(())
+    }
+
+    /// Accept a pending proposal.  Must be called by the proposed address
+    /// before the expiry ledger.
+    pub fn accept_admin(
+        env: Env,
+        proposed: Address,
+        nonce: u64,
+    ) -> Result<(), BondError> {
+        proposed.require_auth();
+        consume_nonce(&env, &proposed, nonce)?;
+
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(BondError::NoAdminTransferPending)?;
+        let expiry: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdminExpiry)
+            .ok_or(BondError::NoAdminTransferPending)?;
+
+        if proposed != pending {
+            return Err(BondError::Unauthorized);
+        }
+        if env.ledger().sequence() >= expiry {
+            return Err(BondError::AdminTransferExpired);
+        }
+
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(BondError::NotInitialized)?;
+
+        env.storage().instance().set(&DataKey::Admin, &proposed);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage().instance().remove(&DataKey::PendingAdminExpiry);
+        env.events().publish(
+            (Symbol::new(&env, "admin_changed"),),
+            (old_admin, proposed),
+        );
+        Ok(())
+    }
+
+    /// Cancel a pending proposal.  Can be called by the current admin at
+    /// any time — including after expiry to clear stale state.
+    pub fn cancel_admin_proposal(
+        env: Env,
+        current_admin: Address,
+        nonce: u64,
+    ) -> Result<(), BondError> {
+        current_admin.require_auth();
+        consume_nonce(&env, &current_admin, nonce)?;
+        require_admin(&env, &current_admin)?;
+
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage().instance().remove(&DataKey::PendingAdminExpiry);
+        env.events().publish(
+            (Symbol::new(&env, "admin_proposal_cancelled"),),
+            (current_admin,),
+        );
+        Ok(())
     }
 
     /// Issue #188: versioned-interface convention — bump when the contract's
@@ -227,6 +528,28 @@ impl BondIssuer {
             .instance()
             .get(&DataKey::BondCount)
             .unwrap_or(0);
+                let range_key = DataKey::CommittedRanges(config.project_id.clone(), config.credit_vintage);
+        let mut ranges: Vec<SerialRange> = env.storage().persistent().get(&range_key).unwrap_or(vec![&env]);
+        
+        let new_start = config.serial_number_start;
+        let new_end = config.serial_number_end;
+        
+        if new_start > new_end {
+            return Err(BondError::InvalidSupply);
+        }
+        
+        for i in 0..ranges.len() {
+            let r = ranges.get(i).unwrap();
+            let max_start = if new_start > r.start { new_start } else { r.start };
+            let min_end = if new_end < r.end { new_end } else { r.end };
+            if max_start <= min_end {
+                return Err(BondError::InvalidSupply);
+            }
+        }
+        
+        ranges.push_back(SerialRange { start: new_start, end: new_end });
+        env.storage().persistent().set(&range_key, &ranges);
+
         let bond_id = count + 1;
         env.storage().instance().set(&DataKey::BondCount, &bond_id);
 
@@ -242,6 +565,19 @@ impl BondIssuer {
         env.storage()
             .instance()
             .set(&DataKey::BondState(bond_id), &state);
+        env.storage()
+            .persistent()
+            .set(&DataKey::BalanceVersion(bond_id), &0u64);
+        env.storage().persistent().set(
+            &DataKey::SupplyCheckpoint(bond_id, 0),
+            &SupplyCheckpoint {
+                version: 0,
+                total_subscribed: 0,
+            },
+        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::SupplyCheckpointCount(bond_id), &1u32);
 
         env.events().publish(
             (Symbol::new(&env, "bond_issued"),),
@@ -258,7 +594,9 @@ impl BondIssuer {
         amount: i128,
         nonce: u64,
     ) -> Result<(), BondError> {
-        investor.require_auth();
+        if subscription_auction::configured(&env, bond_id) {
+            return Err(BondError::AuctionRequired);
+        }
         consume_nonce(&env, &investor, nonce)?;
 
         if amount <= 0 {
@@ -300,16 +638,59 @@ impl BondIssuer {
             .ok_or(BondError::Overflow)?;
         env.storage().persistent().set(&balance_key, &new_balance);
 
+        let previous_total = state.total_subscribed;
         state.total_subscribed = new_total;
         env.storage()
             .instance()
             .set(&DataKey::BondState(bond_id), &state);
+        let version = advance_balance_version(&env, bond_id)?;
+        append_holder_checkpoint(
+            &env,
+            bond_id,
+            &investor,
+            version,
+            current_balance,
+            new_balance,
+        )?;
+        append_supply_checkpoint(&env, bond_id, version, previous_total, new_total)?;
 
         env.events().publish(
             (Symbol::new(&env, "subscribed"),),
             (bond_id, investor, amount),
         );
 
+        Ok(())
+    }
+
+    /// Read-only preflight shared by the atomic DEX settlement and transfer.
+    pub fn check_transfer(
+        env: Env,
+        from: Address,
+        to: Address,
+        bond_id: u64,
+        amount: i128,
+    ) -> Result<(), BondError> {
+        validate_transfer(&env, &from, &to, bond_id, amount)
+    }
+
+    /// Issuer compliance authority can block either trade participant.
+    pub fn set_transfer_blocked(
+        env: Env,
+        caller: Address,
+        holder: Address,
+        blocked: bool,
+        nonce: u64,
+    ) -> Result<(), BondError> {
+        caller.require_auth();
+        require_admin(&env, &caller)?;
+        consume_nonce(&env, &caller, nonce)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::TransferBlocked(holder.clone()), &blocked);
+        env.events().publish(
+            (Symbol::new(&env, "transfer_compliance"),),
+            (holder, blocked),
+        );
         Ok(())
     }
 
@@ -324,37 +705,9 @@ impl BondIssuer {
         from.require_auth();
         consume_nonce(&env, &from, nonce)?;
 
-        if to == from {
-            return Err(BondError::Unauthorized);
-        }
-        if amount <= 0 {
-            return Err(BondError::ZeroAmount);
-        }
-
-        let config: BondConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::BondConfig(bond_id))
-            .ok_or(BondError::BondNotFound)?;
-
-        let state: BondState = env
-            .storage()
-            .instance()
-            .get(&DataKey::BondState(bond_id))
-            .ok_or(BondError::BondNotFound)?;
-        if state.status != BondStatus::Active {
-            return Err(BondError::BondAlreadyMatured);
-        }
-
-        if env.ledger().timestamp() >= config.maturity_date {
-            return Err(BondError::BondAlreadyMatured);
-        }
-
+        validate_transfer(&env, &from, &to, bond_id, amount)?;
         let from_key = DataKey::HolderBalance(bond_id, from.clone());
         let from_balance: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
-        if from_balance < amount {
-            return Err(BondError::InsufficientSupply);
-        }
 
         let new_from_balance = from_balance
             .checked_sub(amount)
@@ -365,6 +718,16 @@ impl BondIssuer {
         let to_balance: i128 = env.storage().persistent().get(&to_key).unwrap_or(0);
         let new_to_balance = to_balance.checked_add(amount).ok_or(BondError::Overflow)?;
         env.storage().persistent().set(&to_key, &new_to_balance);
+        let version = advance_balance_version(&env, bond_id)?;
+        append_holder_checkpoint(
+            &env,
+            bond_id,
+            &from,
+            version,
+            from_balance,
+            new_from_balance,
+        )?;
+        append_holder_checkpoint(&env, bond_id, &to, version, to_balance, new_to_balance)?;
 
         env.events().publish(
             (Symbol::new(&env, "transferred"),),
@@ -404,6 +767,8 @@ impl BondIssuer {
         Ok(())
     }
 
+    /// Compatibility path: succeeds synchronously only when the FIFO is idle
+    /// and both liquidity and this cycle's budget cover the complete request.
     pub fn redeem(
         env: Env,
         holder: Address,
@@ -412,61 +777,135 @@ impl BondIssuer {
         nonce: u64,
     ) -> Result<(), BondError> {
         holder.require_auth();
-        consume_nonce(&env, &holder, nonce)?;
-
-        if amount <= 0 {
-            return Err(BondError::ZeroAmount);
+        if nonce != Self::get_nonce(env.clone(), holder.clone()) {
+            return Err(BondError::InvalidNonce);
         }
-
-        let mut state: BondState = env
-            .storage()
-            .instance()
-            .get(&DataKey::BondState(bond_id))
-            .ok_or(BondError::BondNotFound)?;
         let config: BondConfig = env
             .storage()
             .instance()
             .get(&DataKey::BondConfig(bond_id))
             .ok_or(BondError::BondNotFound)?;
-
+        let state: BondState = env
+            .storage()
+            .instance()
+            .get(&DataKey::BondState(bond_id))
+            .ok_or(BondError::BondNotFound)?;
         if state.status != BondStatus::Matured {
             return Err(BondError::BondAlreadyMatured);
         }
-
-        let balance_key = DataKey::HolderBalance(bond_id, holder.clone());
-        let current_balance: i128 = env.storage().persistent().get(&balance_key).unwrap_or(0);
-        if current_balance < amount {
+        if amount <= 0 {
+            return Err(BondError::ZeroAmount);
+        }
+        let balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HolderBalance(bond_id, holder.clone()))
+            .unwrap_or(0);
+        if amount > balance {
             return Err(BondError::InsufficientSupply);
+        }
+        let head = redemption_queue::cursor(&env, &DataKey::RedemptionHead(bond_id));
+        let tail = redemption_queue::cursor(&env, &DataKey::RedemptionTail(bond_id));
+        if head != 0 && head <= tail {
+            return Err(BondError::RedemptionQueueRequired);
         }
         let payout = amount
             .checked_mul(config.face_value)
             .ok_or(BondError::Overflow)?;
-        let pool_key = DataKey::RedemptionPool(bond_id);
-        let pool: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
+        let pool: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RedemptionPool(bond_id))
+            .unwrap_or(0);
         if pool < payout {
             return Err(BondError::RedemptionUnderfunded);
         }
-        env.storage().persistent().set(&pool_key, &(pool - payout));
-
-        let new_balance = current_balance
-            .checked_sub(amount)
-            .ok_or(BondError::Overflow)?;
-        env.storage().persistent().set(&balance_key, &new_balance);
-
-        state.total_subscribed = state
-            .total_subscribed
-            .checked_sub(amount)
-            .ok_or(BondError::Overflow)?;
-        env.storage()
-            .instance()
-            .set(&DataKey::BondState(bond_id), &state);
-
-        env.events().publish(
-            (Symbol::new(&env, "redeemed"),),
-            (bond_id, holder, amount, payout),
-        );
-
+        let budget = redemption_queue::budget(&env, bond_id);
+        let cycle = redemption_queue::cycle(&env, bond_id, &budget);
+        if payout > budget.principal_per_cycle - cycle.paid {
+            return Err(BondError::RedemptionQueueRequired);
+        }
+        let request_key = env
+            .crypto()
+            .sha256(&soroban_sdk::Bytes::from_array(&env, &nonce.to_be_bytes()))
+            .into();
+        let id = redemption_queue::enqueue(&env, holder, bond_id, amount, request_key, nonce)?;
+        if id <= tail {
+            return Err(BondError::DuplicateRedemptionRequest);
+        }
+        if redemption_queue::process(&env, bond_id, 1)? != 1 {
+            return Err(BondError::RedemptionQueueRequired);
+        }
         Ok(())
+    }
+
+    pub fn configure_redemption_budget(
+        env: Env,
+        caller: Address,
+        bond_id: u64,
+        principal_per_cycle: i128,
+        ledgers_per_cycle: u32,
+        nonce: u64,
+    ) -> Result<(), BondError> {
+        caller.require_auth();
+        require_admin(&env, &caller)?;
+        let config: BondConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::BondConfig(bond_id))
+            .ok_or(BondError::BondNotFound)?;
+        if principal_per_cycle < config.face_value || ledgers_per_cycle == 0 {
+            return Err(BondError::InvalidRedemptionBudget);
+        }
+        if redemption_queue::cursor(&env, &DataKey::RedemptionTail(bond_id)) != 0 {
+            return Err(BondError::InvalidRedemptionBudget);
+        }
+        consume_nonce(&env, &caller, nonce)?;
+        let key = DataKey::RedemptionBudget(bond_id);
+        let budget = RedemptionBudget {
+            principal_per_cycle,
+            ledgers_per_cycle,
+        };
+        env.storage().instance().set(&key, &budget);
+        env.events()
+            .publish((Symbol::new(&env, "redemption_budget"),), (bond_id, budget));
+        Ok(())
+    }
+
+    pub fn request_redemption(
+        env: Env,
+        holder: Address,
+        bond_id: u64,
+        amount: i128,
+        request_key: BytesN<32>,
+        nonce: u64,
+    ) -> Result<u64, BondError> {
+        holder.require_auth();
+        redemption_queue::enqueue(&env, holder, bond_id, amount, request_key, nonce)
+    }
+
+    /// Permissionless and bounded; callers cannot select or skip a holder.
+    pub fn process_redemptions(env: Env, bond_id: u64, limit: u32) -> Result<u32, BondError> {
+        redemption_queue::process(&env, bond_id, limit)
+    }
+
+    pub fn get_redemption_request(
+        env: Env,
+        bond_id: u64,
+        id: u64,
+    ) -> Result<RedemptionRequest, BondError> {
+        let key = DataKey::RedemptionRequest(bond_id, id);
+        let request = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(BondError::RedemptionQueueRequired)?;
+        redemption_queue::touch(&env, &key);
+        Ok(request)
+    }
+
+    pub fn get_redemption_budget(env: Env, bond_id: u64) -> RedemptionBudget {
+        redemption_queue::budget(&env, bond_id)
     }
 
     pub fn get_bond(env: Env, bond_id: u64) -> Result<BondConfig, BondError> {
@@ -488,6 +927,30 @@ impl BondIssuer {
             .persistent()
             .get(&DataKey::HolderBalance(bond_id, holder))
             .unwrap_or(0)
+    }
+
+    pub fn get_balance_version(env: Env, bond_id: u64) -> Result<u64, BondError> {
+        if !env.storage().instance().has(&DataKey::BondState(bond_id)) {
+            return Err(BondError::BondNotFound);
+        }
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::BalanceVersion(bond_id))
+            .unwrap_or(0))
+    }
+
+    pub fn get_holder_balance_at_version(
+        env: Env,
+        bond_id: u64,
+        holder: Address,
+        version: u64,
+    ) -> Result<i128, BondError> {
+        let current_version = Self::get_balance_version(env.clone(), bond_id)?;
+        if version > current_version {
+            return Err(BondError::InvalidBalanceSnapshot);
+        }
+        holder_balance_at_version(&env, bond_id, &holder, version)
     }
 
     pub fn get_redemption_pool(env: Env, bond_id: u64) -> i128 {
@@ -584,6 +1047,18 @@ impl BondIssuer {
         Ok(state.total_subscribed)
     }
 
+    pub fn total_subscribed_at_version(
+        env: Env,
+        bond_id: u64,
+        version: u64,
+    ) -> Result<i128, BondError> {
+        let current_version = Self::get_balance_version(env.clone(), bond_id)?;
+        if version > current_version {
+            return Err(BondError::InvalidBalanceSnapshot);
+        }
+        total_subscribed_at_version(&env, bond_id, version)
+    }
+
     pub fn bond_count(env: Env) -> u64 {
         env.storage()
             .instance()
@@ -666,7 +1141,9 @@ impl BondIssuer {
             .get(&DataKey::BondState(bond_id))
             .ok_or(BondError::BondNotFound)?;
 
-        let expected_failure = if amount <= 0 {
+        let expected_failure = if subscription_auction::configured(&env, bond_id) {
+            Some(BondError::AuctionRequired as u32)
+        } else if amount <= 0 {
             Some(BondError::ZeroAmount as u32)
         } else if state.status != BondStatus::Active
             || env.ledger().timestamp() >= config.maturity_date
@@ -690,9 +1167,150 @@ impl BondIssuer {
     }
 }
 
+
+
+fn validate_transfer(
+    env: &Env,
+    from: &Address,
+    to: &Address,
+    bond_id: u64,
+    amount: i128,
+) -> Result<(), BondError> {
+    if to == from {
+        return Err(BondError::Unauthorized);
+    }
+    if amount <= 0 {
+        return Err(BondError::ZeroAmount);
+    }
+
+    let config: BondConfig = env
+        .storage()
+        .instance()
+        .get(&DataKey::BondConfig(bond_id))
+        .ok_or(BondError::BondNotFound)?;
+
+    let state: BondState = env
+        .storage()
+        .instance()
+        .get(&DataKey::BondState(bond_id))
+        .ok_or(BondError::BondNotFound)?;
+    if state.status != BondStatus::Active {
+        return Err(BondError::BondAlreadyMatured);
+    }
+
+    if env.ledger().timestamp() >= config.maturity_date {
+        return Err(BondError::BondAlreadyMatured);
+    }
+
+    let from_key = DataKey::HolderBalance(bond_id, from.clone());
+    let from_balance: i128 = env.storage().persistent().get(&from_key).unwrap_or(0);
+    if from_balance < amount {
+        return Err(BondError::InsufficientSupply);
+    }
+
+    let to_balance: i128 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::HolderBalance(bond_id, to.clone()))
+        .unwrap_or(0);
+    to_balance.checked_add(amount).ok_or(BondError::Overflow)?;
+    for party in [from, to] {
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::TransferBlocked(party.clone()))
+            .unwrap_or(false)
+        {
+            return Err(BondError::Unauthorized);
+        }
+    }
+    Ok(())
+}
+
+fn settle_redemption(
+    env: &Env,
+    holder: Address,
+    bond_id: u64,
+    amount: i128,
+) -> Result<(), BondError> {
+    if amount <= 0 {
+        return Err(BondError::ZeroAmount);
+    }
+
+    let mut state: BondState = env
+        .storage()
+        .instance()
+        .get(&DataKey::BondState(bond_id))
+        .ok_or(BondError::BondNotFound)?;
+    let config: BondConfig = env
+        .storage()
+        .instance()
+        .get(&DataKey::BondConfig(bond_id))
+        .ok_or(BondError::BondNotFound)?;
+
+    if state.status != BondStatus::Matured {
+        return Err(BondError::BondAlreadyMatured);
+    }
+
+    let balance_key = DataKey::HolderBalance(bond_id, holder.clone());
+    let current_balance: i128 = env.storage().persistent().get(&balance_key).unwrap_or(0);
+    if current_balance < amount {
+        return Err(BondError::InsufficientSupply);
+    }
+    let payout = amount
+        .checked_mul(config.face_value)
+        .ok_or(BondError::Overflow)?;
+    let pool_key = DataKey::RedemptionPool(bond_id);
+    let pool: i128 = env.storage().persistent().get(&pool_key).unwrap_or(0);
+    if pool < payout {
+        return Err(BondError::RedemptionUnderfunded);
+    }
+    env.storage().persistent().set(&pool_key, &(pool - payout));
+
+    let new_balance = current_balance
+        .checked_sub(amount)
+        .ok_or(BondError::Overflow)?;
+    env.storage().persistent().set(&balance_key, &new_balance);
+
+    let previous_total = state.total_subscribed;
+    state.total_subscribed = state
+        .total_subscribed
+        .checked_sub(amount)
+        .ok_or(BondError::Overflow)?;
+    env.storage()
+        .instance()
+        .set(&DataKey::BondState(bond_id), &state);
+    let version = advance_balance_version(&env, bond_id)?;
+    append_holder_checkpoint(
+        &env,
+        bond_id,
+        &holder,
+        version,
+        current_balance,
+        new_balance,
+    )?;
+    append_supply_checkpoint(
+        &env,
+        bond_id,
+        version,
+        previous_total,
+        state.total_subscribed,
+    )?;
+
+    env.events().publish(
+        (Symbol::new(&env, "redeemed"),),
+        (bond_id, holder, amount, payout),
+    );
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+    mod redemption_queue_test { include!("redemption_queue_test.rs"); }
+    mod transfer_preflight_test { include!("transfer_preflight_test.rs"); }
+    mod subscription_auction_test { include!("subscription_auction_test.rs"); }
     use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, vec, BytesN};
 
     fn create_project_id(env: &Env, value: u8) -> BytesN<32> {
@@ -708,7 +1326,11 @@ mod test {
             coupon_schedule: vec![&env, 1000000u64, 2000000u64],
             credit_type: nbbs_shared::CreditType::Carbon,
             maturity_date: 3000000,
-            total_supply: 10000,
+            total_supply: 10_000,
+            credit_vintage: 2024,
+            serial_number_start: 1,
+            serial_number_end: 10_000,
+            
         }
     }
 
@@ -720,6 +1342,82 @@ mod test {
         let contract_id = env.register(BondIssuer, (&admin,));
         let client = BondIssuerClient::new(&env, &contract_id);
         (env, client, admin, user)
+    }
+
+
+    #[test]
+    fn test_issue_bond_overlap_detection() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let id = env.register(BondIssuer, (admin.clone(),));
+        let client = BondIssuerClient::new(&env, &id);
+
+        let config1 = BondConfig {
+            project_id: create_project_id(&env, 1),
+            face_value: 1000,
+            coupon_schedule: vec![&env, 1000u64],
+            credit_type: CreditType::Carbon,
+            maturity_date: 2000,
+            total_supply: 10_000,
+            credit_vintage: 2024,
+            serial_number_start: 100,
+            serial_number_end: 200,
+        };
+        assert_eq!(client.issue_bond(&admin, &config1, &0), 1);
+
+        // Near-miss (adjacent) - before
+        let config2 = BondConfig {
+            project_id: create_project_id(&env, 1),
+            face_value: 1000,
+            coupon_schedule: vec![&env, 1000u64],
+            credit_type: CreditType::Carbon,
+            maturity_date: 2000,
+            total_supply: 10_000,
+            credit_vintage: 2024,
+            serial_number_start: 50,
+            serial_number_end: 99,
+        };
+        assert_eq!(client.issue_bond(&admin, &config2, &1), 2);
+
+        // Near-miss (adjacent) - after
+        let config3 = BondConfig {
+            project_id: create_project_id(&env, 1),
+            face_value: 1000,
+            coupon_schedule: vec![&env, 1000u64],
+            credit_type: CreditType::Carbon,
+            maturity_date: 2000,
+            total_supply: 10_000,
+            credit_vintage: 2024,
+            serial_number_start: 201,
+            serial_number_end: 300,
+        };
+        assert_eq!(client.issue_bond(&admin, &config3, &2), 3);
+
+        // Exact overlap
+        let mut config_overlap = config1.clone();
+        config_overlap.serial_number_start = 150;
+        config_overlap.serial_number_end = 250;
+        assert_eq!(client.try_issue_bond(&admin, &config_overlap, &3), Err(Ok(BondError::InvalidSupply)));
+
+        // Subset
+        let mut config_subset = config1.clone();
+        config_subset.serial_number_start = 120;
+        config_subset.serial_number_end = 180;
+        assert_eq!(client.try_issue_bond(&admin, &config_subset, &3), Err(Ok(BondError::InvalidSupply)));
+        
+        // Overlap boundary - start
+        let mut config_b1 = config1.clone();
+        config_b1.serial_number_start = 90;
+        config_b1.serial_number_end = 100;
+        assert_eq!(client.try_issue_bond(&admin, &config_b1, &3), Err(Ok(BondError::InvalidSupply)));
+
+        // Overlap boundary - end
+        let mut config_b2 = config1.clone();
+        config_b2.serial_number_start = 200;
+        config_b2.serial_number_end = 210;
+        assert_eq!(client.try_issue_bond(&admin, &config_b2, &3), Err(Ok(BondError::InvalidSupply)));
     }
 
     #[test]
@@ -1138,6 +1836,38 @@ mod test {
     }
 
     #[test]
+    fn test_balance_checkpoints_preserve_settlement_snapshot() {
+        let (env, client, admin, holder) = setup();
+        let recipient = Address::generate(&env);
+        let bond_id = client.issue_bond(&admin, &make_config(&env), &0);
+        client.subscribe(&holder, &bond_id, &1_000, &0);
+        let settlement_version = client.get_balance_version(&bond_id);
+
+        client.transfer(&holder, &recipient, &bond_id, &400, &1);
+        let later_subscriber = Address::generate(&env);
+        client.subscribe(&later_subscriber, &bond_id, &500, &0);
+        assert_eq!(
+            client.get_holder_balance_at_version(&bond_id, &holder, &settlement_version),
+            1_000
+        );
+        assert_eq!(
+            client.get_holder_balance_at_version(&bond_id, &recipient, &settlement_version),
+            0
+        );
+        assert_eq!(
+            client.total_subscribed_at_version(&bond_id, &settlement_version),
+            1_000
+        );
+        assert_eq!(client.total_subscribed(&bond_id), 1_500);
+        assert_eq!(client.get_holder_balance(&bond_id, &holder), 600);
+        assert_eq!(client.get_holder_balance(&bond_id, &recipient), 400);
+        assert_eq!(
+            client.try_get_holder_balance_at_version(&bond_id, &holder, &4),
+            Err(Ok(BondError::InvalidBalanceSnapshot))
+        );
+    }
+
+    #[test]
     fn test_transfer_more_than_owned() {
         let (env, client, admin, user) = setup();
         let user2 = Address::generate(&env);
@@ -1234,7 +1964,10 @@ mod test {
         assert_eq!(bond_id, 1);
         assert_eq!(client.bond_count(), 1);
 
-        client.issue_bond(&admin, &config, &1);
+                let mut config2 = config.clone();
+        config2.serial_number_start = 10001;
+        config2.serial_number_end = 20000;
+        client.issue_bond(&admin, &config2, &1);
         assert_eq!(client.bond_count(), 2);
     }
 
@@ -1514,4 +2247,5 @@ mod test {
             }
         }
     }
+
 }

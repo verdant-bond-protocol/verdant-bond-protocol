@@ -5,6 +5,7 @@ import {
   MigrationRecord,
   MigrationRunReport,
 } from './migration.interface';
+import { ReleaseReadinessReport, evaluateMigrationReleaseReadiness } from './release-readiness';
 
 /**
  * Migration safety framework (issue #263): dry-run preview, mandatory
@@ -107,7 +108,9 @@ export class MigrationSafetyService {
     }
 
     // ── 3. post-checks ──────────────────────────────────────────────────────
-    const postCheckPhase: MigrationPhaseReport = {
+    const postCheckPhase: MigrationPhaseReport & {
+      postCheckResults: NonNullable<MigrationPhaseReport['postCheckResults']>;
+    } = {
       phase: 'post-check',
       startedAt: new Date().toISOString(),
       ok: true,
@@ -138,11 +141,30 @@ export class MigrationSafetyService {
 
   /** Every recorded run, newest first — the audit trail for migrations. */
   getHistory(): MigrationRecord[] {
-    return [...this.history].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    // Reversed first so runs started in the same millisecond keep newest-first
+    // order under the stable sort.
+    return [...this.history].reverse().sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
 
   getRegisteredIds(): string[] {
     return [...this.definitions.keys()];
+  }
+
+  /**
+   * Go/no-go for a release containing `releaseMigrationIds` (default: every
+   * registered migration, in registration order) (#514). Read-only.
+   */
+  evaluateReleaseReadiness(
+    releaseMigrationIds?: string[],
+    options: { now?: Date; maxDryRunAgeMs?: number } = {},
+  ): ReleaseReadinessReport {
+    return evaluateMigrationReleaseReadiness({
+      releaseMigrationIds: releaseMigrationIds ?? this.getRegisteredIds(),
+      definitions: [...this.definitions.values()],
+      history: this.history,
+      now: options.now ?? new Date(),
+      maxDryRunAgeMs: options.maxDryRunAgeMs,
+    });
   }
 
   isRegistered(migrationId: string): boolean {

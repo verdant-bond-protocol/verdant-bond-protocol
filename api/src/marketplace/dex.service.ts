@@ -5,6 +5,9 @@ import {
   NotFoundException,
   HttpException,
   HttpStatus,
+  Inject,
+  forwardRef,
+  Optional,
 } from '@nestjs/common';
 import { ContractService } from '../stellar/contract.service';
 import { ContractException } from '../stellar/contract-errors';
@@ -29,8 +32,8 @@ import { toBigIntString } from '../common/utils';
 import { ConfigService } from '../config/config.service';
 import { FeatureFlagsService, FeatureFlag } from '../config/feature-flags.service';
 import { normalizeQuoteAssetSymbol } from './quote-assets';
-
-
+import { HolderIndexService } from '../bonds/holder-index.service';
+import { PriceImpactService } from './price-impact.service';
 
 const DEX_ERROR_CODE = {
   NotInitialized: 1,
@@ -55,7 +58,9 @@ export class DexService {
     private readonly redis: RedisService,
     private readonly signingKeys: SigningKeyProvider,
     private readonly configService: ConfigService,
+    private readonly holderIndexService: HolderIndexService,
     private readonly featureFlagsService: FeatureFlagsService,
+    @Optional() @Inject(forwardRef(() => PriceImpactService)) private readonly priceImpactService?: PriceImpactService,
   ) {}
 
   async listOrders(
@@ -179,6 +184,20 @@ export class DexService {
       );
     }
 
+    if (this.priceImpactService) {
+      // #638: evaluate the fill the buyer will actually get — this order, at
+      // this order's price — against the buyer's own tolerance as well as the
+      // tier cap. Runs before any contract call, so a rejection consumes no
+      // nonce and moves no escrow.
+      const evaluation = await this.priceImpactService.evaluatePriceImpact(
+        order.bondId,
+        dto.amount.toString(),
+        order.quoteAsset,
+        { targetOrder: order, maxPriceImpactBps: dto.maxPriceImpactBps },
+      );
+      this.priceImpactService.assertPriceImpactPermitted(evaluation);
+    }
+
     const adminSecret = this.getAdminSecret();
 
     let transactionHash: string | undefined;
@@ -196,6 +215,8 @@ export class DexService {
     } catch (error) {
       throw this.mapDexError(error);
     }
+
+    await this.holderIndexService.recordTransfer(order.bondId, order.seller, buyerAddress);
 
     await this.redis.invalidateTag('orders');
     await this.redis.invalidateTag('prices');
@@ -473,20 +494,14 @@ export class DexService {
   }
 
   private mapDexError(error: unknown): Error {
+    let code: number | undefined;
     if (error instanceof ContractException) {
-      const code = error.rawErrorCode as number | undefined;
-      if (code === DEX_ERROR_CODE.InsufficientFunds) {
-        return new HttpException(
-          'Insufficient escrowed funds. Call POST /marketplace/escrow/deposit before purchasing.',
-          HttpStatus.PAYMENT_REQUIRED,
-        );
-      }
-      return new BadRequestException(error.detail || String(error.message));
+      code = error.rawErrorCode as number | undefined;
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      const match = message.match(/#(\d+)/) ?? message.match(/Error\(-(\d+)/);
+      code = match ? Number(match[1]) : undefined;
     }
-
-    const message = error instanceof Error ? error.message : String(error);
-    const match = message.match(/#(\d+)/) ?? message.match(/Error\(-(\d+)/);
-    const code = match ? Number(match[1]) : undefined;
 
     if (code === DEX_ERROR_CODE.InsufficientFunds) {
       return new HttpException(
@@ -509,10 +524,12 @@ export class DexService {
       return new NotFoundException('Order not found.');
     }
 
+    // A ContractException is itself an HttpException: returning it unchanged
+    // keeps its stable code and retry classification for consumers (#641).
     if (error instanceof HttpException) {
       return error;
     }
 
-    return new BadRequestException(message);
+    return new BadRequestException(error instanceof Error ? error.message : String(error));
   }
 }
