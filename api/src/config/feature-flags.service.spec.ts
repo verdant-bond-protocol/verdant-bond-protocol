@@ -1,5 +1,11 @@
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import { FeatureFlagsService, FeatureFlag, FeatureFlagStatus } from './feature-flags.service';
+import {
+  FeatureFlagsService,
+  FeatureFlag,
+  FeatureFlagStatus,
+  FeatureRolloutActor,
+} from './feature-flags.service';
 
 describe('FeatureFlagsService — Feature Rollout Guardrails (#425)', () => {
   let service: FeatureFlagsService;
@@ -229,6 +235,185 @@ describe('FeatureFlagsService — Feature Rollout Guardrails (#425)', () => {
       // Now all users are enabled, not just 10%
       expect(service.isEnabled(FeatureFlag.ENABLE_INVESTOR_REDEMPTION, 'random-user')).toBe(true);
       expect(service.getAllFlags()[FeatureFlag.ENABLE_INVESTOR_REDEMPTION].canary).toBe(false);
+    });
+  });
+
+  describe('Feature Rollout Guardrails (#733)', () => {
+    const adminActor: FeatureRolloutActor = { id: 'admin-1', role: 'maintainer' };
+    const incidentOpsActor: FeatureRolloutActor = { id: 'ops-1', role: 'settlement_manager' };
+    const investorActor: FeatureRolloutActor = { id: 'inv-1', role: 'investor' };
+
+    it('preserves monotonic sticky cohorts as rolloutPercentage increases', () => {
+      const flag = FeatureFlag.ENABLE_SECONDARY_MARKET;
+      service.transitionFeature(
+        { flag, action: 'set_percentage', rolloutPercentage: 10, reason: '10% stage' },
+        adminActor,
+      );
+      const cohort10 = Array.from({ length: 200 }, (_, i) => `user-${i}`).filter((id) =>
+        service.isEnabled(flag, id),
+      );
+      expect(cohort10.length).toBeGreaterThan(0);
+
+      service.transitionFeature(
+        { flag, action: 'set_percentage', rolloutPercentage: 50, reason: '50% stage' },
+        adminActor,
+      );
+      // Every user enabled at 10% MUST remain enabled at 50% (zero cohort thrashing)
+      for (const userId of cohort10) {
+        expect(service.isEnabled(flag, userId)).toBe(true);
+      }
+
+      const evalDetail = service.evaluate(flag, { userId: cohort10[0] });
+      expect(evalDetail.enabled).toBe(true);
+      expect(evalDetail.stage).toBe('GRADUAL');
+      expect(evalDetail.bucket).toBeDefined();
+    });
+
+    it('enforces RBAC: blocks unauthorized actors and scopes settlement_manager to emergency_disable only', () => {
+      const flag = FeatureFlag.ENABLE_AUTO_COUPON_DISTRIBUTION;
+
+      expect(() =>
+        service.transitionFeature({ flag, action: 'enable', reason: 'Unauthorized' }, investorActor),
+      ).toThrow(ForbiddenException);
+
+      // Settlement manager cannot enable, only emergency_disable
+      expect(() =>
+        service.transitionFeature({ flag, action: 'enable', reason: 'Ops enable' }, incidentOpsActor),
+      ).toThrow(ForbiddenException);
+
+      service.transitionFeature({ flag, action: 'enable', reason: 'Admin enable' }, adminActor);
+      const emergency = service.transitionFeature(
+        { flag, action: 'emergency_disable', reason: 'Settlement anomaly' },
+        incidentOpsActor,
+      );
+      expect(emergency.currentState.status).toBe(FeatureFlagStatus.EMERGENCY);
+      expect(service.isEnabled(flag)).toBe(false);
+    });
+
+    it('blocks promotion when healthGate or Soroban guardrail fails, and requires healthGate out of EMERGENCY', () => {
+      const flag = FeatureFlag.ENABLE_INVESTOR_REDEMPTION;
+
+      // Unverified Soroban contract blocks promotion
+      expect(() =>
+        service.transitionFeature(
+          {
+            flag,
+            action: 'canary',
+            reason: 'Promote before verification',
+            sorobanGuardrail: { contractVerified: false },
+          },
+          adminActor,
+        ),
+      ).toThrow(ConflictException);
+
+      // Excessive Stellar ledger lag blocks promotion
+      expect(() =>
+        service.transitionFeature(
+          {
+            flag,
+            action: 'canary',
+            reason: 'Promote while RPC lags',
+            sorobanGuardrail: { contractVerified: true, ledgerLagLedgers: 25, maxAllowedLedgerLag: 12 },
+          },
+          adminActor,
+        ),
+      ).toThrow(ConflictException);
+
+      // Emergency disable then attempt to re-enable without healthGate -> blocked
+      service.transitionFeature(
+        { flag, action: 'emergency_disable', reason: 'Incident' },
+        incidentOpsActor,
+      );
+      expect(() =>
+        service.transitionFeature({ flag, action: 'enable', reason: 'Blind retry' }, adminActor),
+      ).toThrow(ConflictException);
+
+      // Passing healthGate + Soroban guardrail succeeds
+      const recovered = service.transitionFeature(
+        {
+          flag,
+          action: 'canary',
+          rolloutPercentage: 10,
+          reason: 'Verified recovery',
+          healthGate: { healthy: true },
+          sorobanGuardrail: { contractVerified: true, ledgerLagLedgers: 2, maxAllowedLedgerLag: 12 },
+        },
+        adminActor,
+      );
+      expect(recovered.currentState.stage).toBe('CANARY');
+    });
+
+    it('rejects malformed rollout inputs without mutating flag state', () => {
+      const flag = FeatureFlag.ENABLE_GOVERNANCE_PROPOSALS;
+
+      expect(() =>
+        service.transitionFeature(
+          { flag, action: 'set_percentage', rolloutPercentage: 150, reason: 'Invalid pct' },
+          adminActor,
+        ),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        service.transitionFeature(
+          { flag, action: 'set_percentage', rolloutPercentage: Number.NaN, reason: 'NaN pct' },
+          adminActor,
+        ),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        service.transitionFeature({ flag, action: 'enable', reason: '   ' }, adminActor),
+      ).toThrow(BadRequestException);
+
+      expect(service.isEnabled(flag)).toBe(false);
+    });
+
+    it('handles idempotent retries and rejects conflicting operationId reuse', () => {
+      const flag = FeatureFlag.ENABLE_SECONDARY_MARKET;
+      const req = {
+        flag,
+        action: 'canary' as const,
+        rolloutPercentage: 15,
+        reason: 'Canary launch',
+        operationId: 'rollout-op-1',
+      };
+
+      const first = service.transitionFeature(req, adminActor);
+      expect(first.replayed).toBe(false);
+      const auditCountAfterFirst = service.getFlagAuditLog(flag).length;
+
+      const replay = service.transitionFeature(req, adminActor);
+      expect(replay.replayed).toBe(true);
+      expect(service.getFlagAuditLog(flag).length).toBe(auditCountAfterFirst);
+
+      expect(() =>
+        service.transitionFeature(
+          { ...req, action: 'enable', rolloutPercentage: 100 },
+          adminActor,
+        ),
+      ).toThrow(ConflictException);
+    });
+
+    it('rolls back to the exact previous snapshot in O(1) and supports idempotent rollback retry', () => {
+      const flag = FeatureFlag.ENABLE_SECONDARY_MARKET;
+
+      service.transitionFeature(
+        { flag, action: 'set_percentage', rolloutPercentage: 25, reason: 'Stage 25%' },
+        adminActor,
+      );
+      service.transitionFeature(
+        { flag, action: 'enable', reason: 'Stage 100%' },
+        adminActor,
+      );
+      expect(service.getAllFlags()[flag].rolloutPercentage).toBe(100);
+
+      const rb = service.rollbackFeatureState(flag, adminActor, 'Latency regression at 100%', 'rb-1');
+      expect(rb.replayed).toBe(false);
+      expect(rb.currentState.rolloutPercentage).toBe(25);
+      expect(rb.currentState.stage).toBe('GRADUAL');
+
+      const rbReplay = service.rollbackFeatureState(flag, adminActor, 'Latency regression at 100%', 'rb-1');
+      expect(rbReplay.replayed).toBe(true);
+      expect(rbReplay.currentState.rolloutPercentage).toBe(25);
     });
   });
 });

@@ -28,12 +28,18 @@ export function sortRecords<T extends SortableRecord>(
   statusPriority: Record<string, number>,
 ): T[] {
   return [...records].sort((a, b) => {
-    const pa = statusPriority[a.status] ?? Infinity;
-    const pb = statusPriority[b.status] ?? Infinity;
+    const pa = Object.prototype.hasOwnProperty.call(statusPriority, a.status)
+      ? statusPriority[a.status]
+      : Infinity;
+    const pb = Object.prototype.hasOwnProperty.call(statusPriority, b.status)
+      ? statusPriority[b.status]
+      : Infinity;
     if (pa !== pb) return pa - pb;
 
-    const ta = new Date(a.createdAt).getTime();
-    const tb = new Date(b.createdAt).getTime();
+    const rawTa = new Date(a.createdAt).getTime();
+    const rawTb = new Date(b.createdAt).getTime();
+    const ta = Number.isFinite(rawTa) ? rawTa : Infinity;
+    const tb = Number.isFinite(rawTb) ? rawTb : Infinity;
     if (ta !== tb) return ta - tb;
 
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
