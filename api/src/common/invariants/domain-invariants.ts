@@ -1,3 +1,5 @@
+import { StrKey } from '@stellar/stellar-sdk';
+
 /**
  * Domain invariants for the Verdant Bond Protocol.
  *
@@ -6,7 +8,41 @@
  * the system is in an impossible state and the violation must be investigated.
  *
  * See: https://github.com/verdant-bond-protocol/verdant-bond-protocol/issues/262
+ * and https://github.com/verdant-bond-protocol/verdant-bond-protocol/issues/704
  */
+
+const INTEGER_STRING_PATTERN = /^-?\d+$/;
+
+function parseStrictBigInt(value: string, fieldName: string): { ok: true; value: bigint } | { ok: false; error: string } {
+  if (typeof value !== 'string' || !INTEGER_STRING_PATTERN.test(value.trim())) {
+    return { ok: false, error: `${fieldName} ("${String(value)}") is not a valid base-10 integer string` };
+  }
+  return { ok: true, value: BigInt(value.trim()) };
+}
+
+export interface BalanceOwnershipSnapshot {
+  bondId: number;
+  totalSupply: string;
+  totalSubscribed: string;
+  holders: ReadonlyArray<{ address: string; balance: string; escrowed?: string }>;
+  resourceOwners?: ReadonlyArray<{ resourceId: string; ownerAddress: string }>;
+  actorAddress?: string;
+  adminAddress?: string;
+  /** When true, enforces full SEP-23 CRC16-XModem StrKey checksum validation. */
+  strictStrKey?: boolean;
+  /** When true, allows Soroban C-addresses in addition to G-addresses. */
+  allowContractAddresses?: boolean;
+}
+
+export interface BalanceOwnershipInvariantReport {
+  ok: boolean;
+  bondId: number;
+  checkedCount: number;
+  holderCount: number;
+  computedTotalSubscribed: string;
+  violations: InvariantResult[];
+  results: InvariantResult[];
+}
 
 export interface InvariantResult {
   name: string;
@@ -151,6 +187,238 @@ export const ownershipInvariants = {
       code: 'INV-006',
     };
   },
+
+  /**
+   * INV-012 (#704): Cryptographic SEP-23 Stellar StrKey verification.
+   * Validates version byte, base32 encoding, and CRC16-XModem checksum using
+   * `@stellar/stellar-sdk` `StrKey` (`G...` Ed25519 public key, optional `C...`
+   * Soroban contract, optional `M...` muxed account) in O(1) time and O(1) space.
+   */
+  async holderAddressStrKeyIsValid(
+    address: string,
+    allowContract = false,
+    allowMuxed = false,
+  ): Promise<InvariantResult> {
+    const isEd25519 = typeof address === 'string' && StrKey.isValidEd25519PublicKey(address);
+    const isContract = allowContract && typeof address === 'string' && StrKey.isValidContract(address);
+    const isMuxed = allowMuxed && typeof address === 'string' && StrKey.isValidMed25519PublicKey(address);
+    const passed = isEd25519 || isContract || isMuxed;
+    const kind = isContract ? 'contract' : isMuxed ? 'muxed' : 'ed25519';
+    return {
+      name: 'INV-012: holder address passes SEP-23 StrKey checksum',
+      passed,
+      message: passed
+        ? `Address ${address} passed SEP-23 StrKey validation (${kind})`
+        : `Address "${String(address)}" failed SEP-23 StrKey validation`,
+      code: 'INV-012',
+    };
+  },
+
+  /**
+   * INV-013 (#704): Conservation of balances across state transitions.
+   * Verifies sum(after) - sum(before) === expectedDelta with exact BigInt
+   * arithmetic and rejects negative or malformed balances.
+   * Time: O(|before| + |after|), Space: O(1) auxiliary.
+   */
+  async balancesConservedAcrossTransition(
+    beforeBalances: Record<string, string>,
+    afterBalances: Record<string, string>,
+    expectedDelta = '0',
+  ): Promise<InvariantResult> {
+    const parsedDelta = parseStrictBigInt(expectedDelta, 'expectedDelta');
+    if (!parsedDelta.ok) {
+      return {
+        name: 'INV-013: balances conserved across state transition',
+        passed: false,
+        message: parsedDelta.error,
+        code: 'INV-013',
+      };
+    }
+
+    let beforeSum = 0n;
+    for (const [addr, raw] of Object.entries(beforeBalances)) {
+      const parsed = parseStrictBigInt(raw, `beforeBalances[${addr}]`);
+      if (!parsed.ok || parsed.value < 0n) {
+        return {
+          name: 'INV-013: balances conserved across state transition',
+          passed: false,
+          message: parsed.ok
+            ? `Negative before balance for ${addr}: ${raw}`
+            : parsed.error,
+          code: 'INV-013',
+        };
+      }
+      beforeSum += parsed.value;
+    }
+
+    let afterSum = 0n;
+    for (const [addr, raw] of Object.entries(afterBalances)) {
+      const parsed = parseStrictBigInt(raw, `afterBalances[${addr}]`);
+      if (!parsed.ok || parsed.value < 0n) {
+        return {
+          name: 'INV-013: balances conserved across state transition',
+          passed: false,
+          message: parsed.ok
+            ? `Negative after balance for ${addr}: ${raw}`
+            : parsed.error,
+          code: 'INV-013',
+        };
+      }
+      afterSum += parsed.value;
+    }
+
+    const actualDelta = afterSum - beforeSum;
+    const passed = actualDelta === parsedDelta.value;
+    return {
+      name: 'INV-013: balances conserved across state transition',
+      passed,
+      message: passed
+        ? `Balance delta (${actualDelta}) matches expectedDelta (${parsedDelta.value})`
+        : `Balance conservation breach: before=${beforeSum}, after=${afterSum}, actualDelta=${actualDelta}, expectedDelta=${parsedDelta.value}`,
+      code: 'INV-013',
+    };
+  },
+
+  /**
+   * INV-014 (#704): Unique canonical ownership & mutation authorization.
+   * Ensures each resource has exactly one non-empty owner (no duplicate
+   * conflicting claims) and that a mutating actor is either the owner or admin.
+   * Time: O(R) for R ownership entries, Space: O(R) for uniqueness map.
+   */
+  async ownershipUniqueAndAuthorized(
+    resourceOwners: ReadonlyArray<{ resourceId: string; ownerAddress: string }>,
+    resourceId: string,
+    actorAddress: string,
+    adminAddress?: string,
+  ): Promise<InvariantResult> {
+    const ownerByResource = new Map<string, string>();
+    for (const entry of resourceOwners) {
+      const id = entry.resourceId?.trim();
+      const owner = entry.ownerAddress?.trim();
+      if (!id || !owner) {
+        return {
+          name: 'INV-014: resource ownership is unique and authorized',
+          passed: false,
+          message: 'Ownership entry has blank resourceId or ownerAddress',
+          code: 'INV-014',
+        };
+      }
+      const existing = ownerByResource.get(id);
+      if (existing !== undefined) {
+        return {
+          name: 'INV-014: resource ownership is unique and authorized',
+          passed: false,
+          message: `Duplicate ownership entry detected for resource "${id}" (${existing} vs ${owner})`,
+          code: 'INV-014',
+        };
+      }
+      ownerByResource.set(id, owner);
+    }
+
+    const canonicalOwner = ownerByResource.get(resourceId);
+    if (!canonicalOwner) {
+      return {
+        name: 'INV-014: resource ownership is unique and authorized',
+        passed: false,
+        message: `Resource "${resourceId}" has no registered owner`,
+        code: 'INV-014',
+      };
+    }
+
+    const isOwner = actorAddress === canonicalOwner;
+    const isAdmin = Boolean(adminAddress && actorAddress === adminAddress);
+    const passed = isOwner || isAdmin;
+    return {
+      name: 'INV-014: resource ownership is unique and authorized',
+      passed,
+      message: passed
+        ? `Actor ${actorAddress} is authorized (${isOwner ? 'owner' : 'admin'}) for resource "${resourceId}"`
+        : `Unauthorized actor ${actorAddress} attempted action on resource "${resourceId}" owned by ${canonicalOwner}`,
+      code: 'INV-014',
+    };
+  },
+
+  /**
+   * INV-015 (#704): Holder index uniqueness & strictly positive balances.
+   * Single-pass Set check guaranteeing no duplicate addresses and no zero/negative
+   * or malformed balances in the indexed holder list.
+   * Time: O(H), Space: O(H).
+   */
+  async noDuplicateOrZeroHolders(
+    holders: ReadonlyArray<{ address: string; balance: string }>,
+  ): Promise<InvariantResult> {
+    const seen = new Set<string>();
+    for (const holder of holders) {
+      if (!holder.address || typeof holder.address !== 'string') {
+        return {
+          name: 'INV-015: holder index has unique addresses with positive balances',
+          passed: false,
+          message: 'Holder index contains an entry with missing address',
+          code: 'INV-015',
+        };
+      }
+      if (seen.has(holder.address)) {
+        return {
+          name: 'INV-015: holder index has unique addresses with positive balances',
+          passed: false,
+          message: `Duplicate holder address detected in index: ${holder.address}`,
+          code: 'INV-015',
+        };
+      }
+      seen.add(holder.address);
+
+      const parsed = parseStrictBigInt(holder.balance, `holder[${holder.address}].balance`);
+      if (!parsed.ok || parsed.value <= 0n) {
+        return {
+          name: 'INV-015: holder index has unique addresses with positive balances',
+          passed: false,
+          message: parsed.ok
+            ? `Holder ${holder.address} has non-positive balance (${holder.balance}) in index`
+            : parsed.error,
+          code: 'INV-015',
+        };
+      }
+    }
+
+    return {
+      name: 'INV-015: holder index has unique addresses with positive balances',
+      passed: true,
+      message: `All ${holders.length} indexed holder(s) are unique with positive balances`,
+      code: 'INV-015',
+    };
+  },
+
+  /**
+   * INV-016 (#704): Escrowed/locked tokens cannot exceed holder balance.
+   * Guarantees 0 <= escrowedAmount <= holderBalance (exact BigInt).
+   * Time: O(1), Space: O(1).
+   */
+  async escrowDoesNotExceedHolderBalance(
+    holderAddress: string,
+    holderBalance: string,
+    escrowedAmount: string,
+  ): Promise<InvariantResult> {
+    const bal = parseStrictBigInt(holderBalance, 'holderBalance');
+    const esc = parseStrictBigInt(escrowedAmount, 'escrowedAmount');
+    if (!bal.ok || !esc.ok) {
+      return {
+        name: 'INV-016: escrowed amount does not exceed holder balance',
+        passed: false,
+        message: !bal.ok ? bal.error : (esc as { ok: false; error: string }).error,
+        code: 'INV-016',
+      };
+    }
+
+    const passed = esc.value >= 0n && bal.value >= 0n && esc.value <= bal.value;
+    return {
+      name: 'INV-016: escrowed amount does not exceed holder balance',
+      passed,
+      message: passed
+        ? `Holder ${holderAddress} escrowed (${escrowedAmount}) <= balance (${holderBalance})`
+        : `Escrow invariant breach for ${holderAddress}: escrowed=${escrowedAmount}, balance=${holderBalance}`,
+      code: 'INV-016',
+    };
+  },
 };
 
 /**
@@ -276,4 +544,147 @@ export async function runAllInvariants(
     }
   }
   return results;
+}
+
+/**
+ * Single-pass composite balance & ownership invariant evaluator (#704).
+ *
+ * Evaluates supply cap (INV-001), bond ID positivity (INV-011), holder
+ * uniqueness/positivity (INV-015), address format/SEP-23 StrKey checksum
+ * (INV-006 / INV-012), escrow bounds (INV-016), conservation sum (INV-005),
+ * and optional resource ownership uniqueness & authorization (INV-014).
+ *
+ * Complexity:
+ *  - Time:  O(H + R) where H = holders.length and R = resourceOwners.length
+ *  - Space: O(H + R) for uniqueness sets and structured report output
+ */
+export async function evaluateBalanceAndOwnershipSuite(
+  snapshot: BalanceOwnershipSnapshot,
+): Promise<BalanceOwnershipInvariantReport> {
+  const results: InvariantResult[] = [];
+  const parsedSupply = parseStrictBigInt(snapshot.totalSupply, 'totalSupply');
+  const parsedSubscribed = parseStrictBigInt(snapshot.totalSubscribed, 'totalSubscribed');
+
+  results.push(await dataIntegrityInvariants.bondIdIsPositive(snapshot.bondId));
+
+  if (!parsedSupply.ok || !parsedSubscribed.ok || parsedSupply.value < 0n || parsedSubscribed.value < 0n) {
+    results.push({
+      name: 'INV-001: subscribed <= totalSupply',
+      passed: false,
+      message: !parsedSupply.ok
+        ? parsedSupply.error
+        : !parsedSubscribed.ok
+          ? parsedSubscribed.error
+          : `Supply/subscribed values must be non-negative (totalSupply=${snapshot.totalSupply}, totalSubscribed=${snapshot.totalSubscribed})`,
+      code: 'INV-001',
+    });
+  } else {
+    results.push(
+      await bondLifecycleInvariants.subscribedDoesNotExceedSupply(
+        snapshot.totalSubscribed,
+        snapshot.totalSupply,
+      ),
+    );
+  }
+
+  const seenHolders = new Set<string>();
+  let computedSum = 0n;
+  let duplicateDetected = false;
+  let invalidBalanceDetected = false;
+
+  for (const holder of snapshot.holders) {
+    if (!holder.address || seenHolders.has(holder.address)) {
+      duplicateDetected = true;
+      results.push({
+        name: 'INV-015: holder index has unique addresses with positive balances',
+        passed: false,
+        message: !holder.address
+          ? 'Holder entry is missing address'
+          : `Duplicate holder address detected: ${holder.address}`,
+        code: 'INV-015',
+      });
+    } else {
+      seenHolders.add(holder.address);
+    }
+
+    const addressCheck = snapshot.strictStrKey
+      ? await ownershipInvariants.holderAddressStrKeyIsValid(
+          holder.address,
+          snapshot.allowContractAddresses === true,
+        )
+      : await ownershipInvariants.holderAddressIsValid(holder.address);
+    if (!addressCheck.passed) {
+      results.push(addressCheck);
+    }
+
+    const parsedBal = parseStrictBigInt(holder.balance, `holder[${holder.address}].balance`);
+    if (!parsedBal.ok || parsedBal.value <= 0n) {
+      invalidBalanceDetected = true;
+      results.push({
+        name: 'INV-004: holder balance must be positive',
+        passed: false,
+        message: parsedBal.ok
+          ? `Holder ${holder.address} has non-positive balance (${holder.balance}) in holder index: impossible state`
+          : parsedBal.error,
+        code: 'INV-004',
+      });
+    } else {
+      computedSum += parsedBal.value;
+    }
+
+    if (holder.escrowed !== undefined) {
+      const escrowCheck = await ownershipInvariants.escrowDoesNotExceedHolderBalance(
+        holder.address,
+        holder.balance,
+        holder.escrowed,
+      );
+      if (!escrowCheck.passed) {
+        results.push(escrowCheck);
+      }
+    }
+  }
+
+  if (!duplicateDetected && !invalidBalanceDetected) {
+    results.push({
+      name: 'INV-015: holder index has unique addresses with positive balances',
+      passed: true,
+      message: `All ${snapshot.holders.length} indexed holder(s) are unique with positive balances`,
+      code: 'INV-015',
+    });
+  }
+
+  if (parsedSubscribed.ok) {
+    const sumPassed = computedSum === parsedSubscribed.value;
+    results.push({
+      name: 'INV-005: sum of holder balances equals totalSubscribed',
+      passed: sumPassed,
+      message: sumPassed
+        ? `Sum of holder balances (${computedSum}) equals totalSubscribed (${snapshot.totalSubscribed})`
+        : `Sum of holder balances (${computedSum}) does not equal totalSubscribed (${snapshot.totalSubscribed}): possible token loss/creation`,
+      code: 'INV-005',
+    });
+  }
+
+  if (snapshot.resourceOwners && snapshot.actorAddress) {
+    const resourceId = `bond:${snapshot.bondId}`;
+    results.push(
+      await ownershipInvariants.ownershipUniqueAndAuthorized(
+        snapshot.resourceOwners,
+        resourceId,
+        snapshot.actorAddress,
+        snapshot.adminAddress,
+      ),
+    );
+  }
+
+  const violations = results.filter((r) => !r.passed);
+  return {
+    ok: violations.length === 0,
+    bondId: snapshot.bondId,
+    checkedCount: results.length,
+    holderCount: snapshot.holders.length,
+    computedTotalSubscribed: computedSum.toString(),
+    violations,
+    results,
+  };
 }

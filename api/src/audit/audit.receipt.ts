@@ -1,4 +1,4 @@
-import { createPublicKey, generateKeyPairSync, sign, verify } from 'crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'crypto';
 import { stableStringify } from './audit.canonical';
 import { AuditRecord } from './audit.interface';
 
@@ -23,10 +23,24 @@ export interface SignedAuditReceipt {
   /** Base64 Ed25519 signature over the canonical receipt message. */
   signature: string;
   signerPublicKey: string;
+  /** Deterministic SHA-256 thumbprint (16 hex chars) of `signerPublicKey` for key rotation lookup. */
+  keyId?: string;
+  /** Optional idempotency key that produced this receipt. */
+  idempotencyKey?: string;
+  /** ISO-8601 timestamp when the receipt was issued. */
+  issuedAt?: string;
   action: string;
   actor: string;
   entityType: string;
   entityId: string;
+}
+
+/**
+ * Computes a deterministic 16-hex-char Key ID (`kid`) thumbprint from an SPKI
+ * public key PEM. Time: O(1) (fixed key size), Space: O(1).
+ */
+export function computeAuditReceiptKeyId(publicKeyPem: string): string {
+  return createHash('sha256').update(publicKeyPem).digest('hex').slice(0, 16);
 }
 
 export type AuditReceiptFailureReason =
@@ -79,7 +93,11 @@ export function auditReceiptPublicKey(privateKeyPem: string): string {
 }
 
 /** Signs an audit entry, producing a receipt bound to that exact entry. */
-export function signAuditReceipt(record: AuditRecord, signer: AuditReceiptKeyPair): SignedAuditReceipt {
+export function signAuditReceipt(
+  record: AuditRecord,
+  signer: AuditReceiptKeyPair,
+  options: { idempotencyKey?: string; issuedAt?: string } = {},
+): SignedAuditReceipt {
   // Ed25519 is a fixed-digest algorithm: Node/OpenSSL requires a null digest.
   const signature = sign(null, Buffer.from(auditReceiptMessage(record)), signer.privateKey).toString('base64');
   return {
@@ -88,6 +106,9 @@ export function signAuditReceipt(record: AuditRecord, signer: AuditReceiptKeyPai
     hash: record.hash,
     signature,
     signerPublicKey: signer.publicKey,
+    keyId: computeAuditReceiptKeyId(signer.publicKey),
+    ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    ...(options.issuedAt ? { issuedAt: options.issuedAt } : {}),
     action: record.action,
     actor: record.actor,
     entityType: record.entityType,
@@ -100,7 +121,7 @@ const failure = (reason: AuditReceiptFailureReason): AuditReceiptVerification =>
 /**
  * Verifies a receipt against the entry it claims to cover. Checks binding
  * fields first (so a receipt cannot be replayed for a different entry), then
- * the signature, then — when supplied — the set of trusted signer keys.
+ * keyId consistency, then trusted signer keys, then the Ed25519 signature.
  */
 export function verifyAuditReceipt(
   record: AuditRecord,
@@ -113,6 +134,9 @@ export function verifyAuditReceipt(
     !receipt.signerPublicKey ||
     !/^[A-Za-z0-9+/]+={0,2}$/.test(receipt.signature)
   ) {
+    return failure('malformed_receipt');
+  }
+  if (receipt.keyId !== undefined && receipt.keyId !== computeAuditReceiptKeyId(receipt.signerPublicKey)) {
     return failure('malformed_receipt');
   }
 

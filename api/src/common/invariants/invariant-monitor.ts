@@ -65,8 +65,12 @@ export interface InvariantMonitorOptions {
   timeoutMs?: number;
   /** Attempts for a check that throws or times out. Default 2. */
   maxAttempts?: number;
+  /** Base backoff in ms between retry attempts (exponential). Default 0 (immediate). */
+  retryBackoffMs?: number;
   /** Consecutive bad runs before the first alert. Default 1. */
   alertThreshold?: number;
+  /** Bounded number of historical reports retained for diagnostics. Default 50. */
+  maxHistorySize?: number;
   onAlert?: (alert: InvariantAlert) => void | Promise<void>;
 }
 
@@ -115,9 +119,12 @@ const assertAdmin = (actor: MonitorActor | undefined): void => {
 
 export class InvariantMonitor {
   private readonly state = new Map<string, TrackedState>();
+  private readonly history: MonitorReport[] = [];
   private readonly timeoutMs: number;
   private readonly maxAttempts: number;
+  private readonly retryBackoffMs: number;
   private readonly alertThreshold: number;
+  private readonly maxHistorySize: number;
   private inFlight?: Promise<MonitorReport>;
 
   constructor(
@@ -126,15 +133,21 @@ export class InvariantMonitor {
   ) {
     this.timeoutMs = options.timeoutMs ?? 5000;
     this.maxAttempts = options.maxAttempts ?? 2;
+    this.retryBackoffMs = options.retryBackoffMs ?? 0;
     this.alertThreshold = options.alertThreshold ?? 1;
+    this.maxHistorySize = options.maxHistorySize ?? 50;
     for (const [name, value] of [
       ['timeoutMs', this.timeoutMs],
       ['maxAttempts', this.maxAttempts],
       ['alertThreshold', this.alertThreshold],
+      ['maxHistorySize', this.maxHistorySize],
     ] as const) {
       if (!Number.isInteger(value) || value < 1) {
         throw new InvariantMonitorError('invalid', `${name} must be a positive integer`);
       }
+    }
+    if (!Number.isInteger(this.retryBackoffMs) || this.retryBackoffMs < 0) {
+      throw new InvariantMonitorError('invalid', 'retryBackoffMs must be a non-negative integer');
     }
     for (const { id } of invariants) {
       if (!id) throw new InvariantMonitorError('invalid', 'Every invariant needs an id');
@@ -158,6 +171,38 @@ export class InvariantMonitor {
   status(actor: MonitorActor): InvariantStatus[] {
     assertAdmin(actor);
     return this.snapshot();
+  }
+
+  /** Bounded history of recent monitor reports (admin-only). */
+  getHistory(actor: MonitorActor): readonly MonitorReport[] {
+    assertAdmin(actor);
+    return [...this.history];
+  }
+
+  /**
+   * Operator recovery/rollback helper (#704): resets a single check's alert
+   * state and consecutive failure counter back to `unknown` after remediation.
+   * Time: O(1), Space: O(1).
+   */
+  resetCheck(actor: MonitorActor, id: string): void {
+    assertAdmin(actor);
+    const tracked = this.state.get(id);
+    if (!tracked) {
+      throw new InvariantMonitorError('invalid', `Unknown invariant id ${id}`);
+    }
+    this.state.set(id, { id, health: 'unknown', consecutiveFailures: 0 });
+  }
+
+  /**
+   * Resets every tracked check and clears bounded history (admin-only).
+   * Time: O(N), Space: O(1).
+   */
+  resetAll(actor: MonitorActor): void {
+    assertAdmin(actor);
+    for (const { id } of this.invariants) {
+      this.state.set(id, { id, health: 'unknown', consecutiveFailures: 0 });
+    }
+    this.history.length = 0;
   }
 
   private snapshot(): InvariantStatus[] {
@@ -228,7 +273,7 @@ export class InvariantMonitor {
 
     const statuses = this.snapshot();
     const count = (health: InvariantHealth) => statuses.filter((s) => s.health === health).length;
-    return {
+    const report: MonitorReport = {
       ok: statuses.every((s) => s.health === 'healthy'),
       checked: statuses.length,
       healthy: count('healthy'),
@@ -238,6 +283,11 @@ export class InvariantMonitor {
       alertErrors,
       statuses,
     };
+    this.history.push(report);
+    if (this.history.length > this.maxHistorySize) {
+      this.history.shift();
+    }
+    return report;
   }
 
   /** A violation is a result, not a failure to run, so it is never retried. */
@@ -256,6 +306,10 @@ export class InvariantMonitor {
         };
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
+        if (attempt < this.maxAttempts && this.retryBackoffMs > 0) {
+          const delayMs = this.retryBackoffMs * Math.pow(2, attempt - 1);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
       }
     }
     return {
