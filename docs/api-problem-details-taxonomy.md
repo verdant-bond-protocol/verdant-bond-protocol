@@ -131,6 +131,21 @@ Client rollout rule: treat an unrecognised `code` as non-retryable and render
   while still guaranteeing a stable `code`.
 - **Contract exceptions** are re-tagged as `SETTLEMENT_FAILED` with the raw
   Soroban code under `contract` so operators can follow `docs/error-mappings.md`.
+- **Authorization and retry paths**: `UNAUTHORIZED`/`FORBIDDEN` stay non-sensitive
+  (no role internals leaked), `STEP_UP_REQUIRED` is retryable after verification,
+  and `RISK_REVIEW_REQUIRED` is non-retryable until review is resolved. These
+  paths are pinned by `api/src/common/errors/api-problem.contract.spec.ts`.
+
+## Recovery and rollback
+
+- **Recovery:** clients should key behavior on `code` + `retryable`; for
+  retryable errors follow `remediation` and `Retry-After` when present, using an
+  idempotency key for mutating settlement requests.
+- **Rollback:** revert taxonomy/filter/spec/doc changes together. The contract
+  tests (`error-codes.contract.spec.ts`, `api-problem.contract.spec.ts`) prevent
+  partial rollbacks or accidental wire-contract drift.
+- **Migration:** no API migration required; codes are append-only and unknown
+  codes must be handled as non-retryable with `detail`/`remediation` fallback.
 
 ## Failure modes & rollback
 
