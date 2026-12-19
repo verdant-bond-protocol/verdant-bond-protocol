@@ -21,6 +21,9 @@ import { createHash } from 'crypto';
  *   only when the replay completes. A failed rebuild leaves the live
  *   projection untouched, and `rollback` restores the previous one.
  * - Replay and rollback are admin-only.
+ * - An upcaster that throws or returns nothing halts the replay with the
+ *   checkpoint intact (#665), and `ProjectionStore.load` restores a persisted
+ *   snapshot, reporting `rebuild_required` when it is stale or altered.
  */
 
 export interface DomainEvent {
@@ -41,6 +44,7 @@ export type ReplayErrorCode =
   | 'forbidden'
   | 'invalid_event'
   | 'unknown_version'
+  | 'upcast_failed'
   | 'sequence_gap'
   | 'conflicting_duplicate'
   | 'handler_failed'
@@ -173,7 +177,17 @@ export class UpcasterRegistry {
       if (!step) {
         throw new EventReplayError('unknown_version', `No upcaster from ${event.type}@${version} to ${version + 1}`);
       }
-      payload = step(payload);
+      try {
+        payload = step(payload);
+      } catch (err) {
+        throw new EventReplayError(
+          'upcast_failed',
+          `Upcaster ${event.type}@${version} failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (payload === undefined || payload === null) {
+        throw new EventReplayError('upcast_failed', `Upcaster ${event.type}@${version} returned no payload`);
+      }
     }
     return { ...event, schemaVersion: current, payload };
   }
@@ -346,6 +360,30 @@ export class ProjectionStore<S> {
 
   get snapshot(): ProjectionSnapshot<S> | undefined {
     return this.live;
+  }
+
+  /**
+   * Makes a persisted snapshot live, for example after a restart. A snapshot
+   * from another projection is a caller error. One taken under another
+   * projection version, or whose digest does not match, is not loaded:
+   * the result is `rebuild_required` and the store is left as it was.
+   */
+  load(snapshot: ProjectionSnapshot<S>, actor: ReplayActor): 'loaded' | 'rebuild_required' {
+    assertAdmin(actor);
+    if (!snapshot || snapshot.projection !== this.projection.name) {
+      throw new EventReplayError('invalid', `Snapshot is not for projection ${this.projection.name}`);
+    }
+    if (snapshot.version !== this.projection.version || snapshot.digest !== snapshotDigest(snapshot)) {
+      return 'rebuild_required';
+    }
+    this.previous = this.live;
+    this.live = seal({
+      projection: snapshot.projection,
+      version: snapshot.version,
+      states: clone(snapshot.states),
+      positions: { ...snapshot.positions },
+    });
+    return 'loaded';
   }
 
   /** Applies new events on top of the live snapshot. Progress is kept even when the replay halts. */
