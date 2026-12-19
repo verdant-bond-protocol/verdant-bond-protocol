@@ -72,6 +72,27 @@ Field rules:
 | **Same `changeId`, different body** | Unchanged, with a 409 response | none |
 | **Rollback** | Only the keys the target changed are restored | `policy.config.rolled_back`, with `rolledBack: <targetChangeId>` |
 
+## Read-only policy simulation with affected-record preview
+
+`POST /api/admin/config/policy/simulate` (JWT + admin) evaluates a proposed
+policy overlay without mutating live configuration.
+
+- **Normal path:** returns `configHash`, `totalEvaluated`, exact `affectedCount`
+  / `unaffectedCount`, per-record `previousOutcome` vs `simulatedOutcome`, and a
+  bounded `affectedExamples` list (`maxExamples` caps examples only; counts stay exact).
+- **Authorization path:** non-admin/maintainer simulation requests are rejected by
+  service-level role checks and controller admin guards.
+- **Failure path:** invalid config shapes/values, jurisdiction codes, or dataset
+  limits fail with 400; optimistic-concurrency drift (`expectedConfigHash` mismatch)
+  fails with 409 and no state mutation.
+- **Retry path:** same `simulationId` + same payload replays the same result;
+  same `simulationId` with a different payload returns 409.
+- **Recovery/rollback:** no rollback is needed because simulation is read-only.
+  The service re-hashes live config after evaluation and fails closed if mutation
+  is detected. To “recover” from a stale simulation, refresh config hash and re-run.
+- **Migration/compatibility:** additive endpoint only; existing policy config and
+  audit record formats are unchanged.
+
 The actor always comes from the authenticated session. A client-supplied `actor` is
 stripped.
 

@@ -153,11 +153,13 @@ generation.
   monitor from at least two locations before paging on `api` blame.
 - **Read-only runs change nothing.** They only perform GET requests.
 
-## Rollback
+## Recovery and rollback
 
-The monitor only calls public endpoints and has no state. To roll back, stop the scheduled
-runs and remove the `monitor:journey` script. Nothing else depends on it. To disable
-retries without touching the runner, remove `--max-attempts` / the
-`SYNTHETIC_MAX_ATTEMPTS` env var (the default is one attempt, the original
-behaviour). The added `steps[].attempts` field is additive: consumers that ignore
-it keep working.
+- **Recovery:** transient 408/429/5xx/network faults are retried with bounded
+  attempts and reused idempotency key for subscribe; on failure, inspect `blame`,
+  step `httpStatus`/`error`, and readiness-degraded dependencies before paging.
+- **Rollback:** stop scheduled runs / remove `monitor:journey` to disable the
+  monitor. To roll back retry behavior only, unset `--max-attempts` /
+  `SYNTHETIC_MAX_ATTEMPTS` (default 1 preserves original behavior).
+- **Migration/compatibility:** no API migration; `steps[].attempts` is additive and
+  existing consumers that ignore it remain compatible.
