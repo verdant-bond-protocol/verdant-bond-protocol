@@ -116,3 +116,21 @@ replaced.
 - **Unchanged contracts:** `PolicyService`'s public methods are unchanged. The audit API
   and record format are unchanged.
 - **Migration:** none needed.
+
+## Signed receipts (#667)
+
+When the audit receipt service is available (it is in the API), each applied
+policy change and rollback returns a signed receipt in `evidence.receipt`, next
+to the audit `sequence`, `hash` and `recordId`. The receipt is an Ed25519
+signature over the audit entry, made with `AUDIT_RECEIPT_SIGNING_KEY`, and can be
+checked offline against the published key with `verifyAuditReceipt`.
+
+- A no-op change and a rejected change carry no receipt, because neither has an
+  applied audit entry.
+- A retry with the same `changeId` and body returns the original receipt; it is
+  not signed again.
+- If signing fails, the change still applies (the audit entry is the evidence),
+  the receipt is left out and the failure is logged. Request a receipt for the
+  entry later from the audit receipt service.
+- Without `AUDIT_RECEIPT_SIGNING_KEY` the key is ephemeral and receipts stop
+  verifying after a restart. Configure a stable key in production.
