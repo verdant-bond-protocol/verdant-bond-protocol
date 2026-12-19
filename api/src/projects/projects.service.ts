@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException, ForbiddenException, Optional } from '@nestjs/common';
 import { ContractService } from '../stellar/contract.service';
 import { StellarService } from '../stellar/stellar.service';
 import { IpfsService } from './ipfs.service';
@@ -28,6 +28,14 @@ import * as crypto from 'crypto';
 
 @Injectable()
 export class ProjectsService {
+  /**
+   * Tail of the pending certification writes per project (#659). Every
+   * read-modify-write of `project:<id>:certifications` runs after the one
+   * before it, so two concurrent edits can no longer both read version N and
+   * overwrite each other's appended CID.
+   */
+  private readonly certificationWriters = new Map<number, Promise<unknown>>();
+
   constructor(
     private readonly contractService: ContractService,
     private readonly stellarService: StellarService,
@@ -244,22 +252,43 @@ export class ProjectsService {
     if (!cid || typeof cid !== 'string') {
       throw new BadRequestException('Certification CID is required');
     }
-    const history = await this.getCertificationHistory(id);
-    if (history.some((v) => v.cid === cid)) {
-      throw new BadRequestException('Certification version already recorded');
-    }
-    const version: CertificationVersion = {
-      version: history.length + 1,
-      cid,
-      previousCid: history.length > 0 ? history[history.length - 1].cid : null,
-      kind,
-      uploadedAt: new Date().toISOString(),
-    };
-    await this.redis.set(
-      `project:${id}:certifications`,
-      JSON.stringify([...history, version]),
+    return this.serializeCertificationWrite(id, async () => {
+      const history = await this.getCertificationHistory(id);
+      if (history.some((v) => v.cid === cid)) {
+        throw new BadRequestException('Certification version already recorded');
+      }
+      const version: CertificationVersion = {
+        version: history.length + 1,
+        cid,
+        previousCid: history.length > 0 ? history[history.length - 1].cid : null,
+        kind,
+        uploadedAt: new Date().toISOString(),
+      };
+      await this.redis.set(
+        `project:${id}:certifications`,
+        JSON.stringify([...history, version]),
+      );
+      return version;
+    });
+  }
+
+  /**
+   * Run `write` after every earlier certification write for project `id`
+   * has settled (#659). A failed write does not block the next one.
+   */
+  private async serializeCertificationWrite<T>(id: number, write: () => Promise<T>): Promise<T> {
+    const previous = this.certificationWriters.get(id) ?? Promise.resolve();
+    const run = previous.then(write, write);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
     );
-    return version;
+    this.certificationWriters.set(id, tail);
+    try {
+      return await run;
+    } finally {
+      if (this.certificationWriters.get(id) === tail) this.certificationWriters.delete(id);
+    }
   }
 
   async getCertificationHistory(id: number): Promise<CertificationVersion[]> {
@@ -314,9 +343,49 @@ export class ProjectsService {
       }
     }
 
+    return this.serializeCertificationWrite(id, () => this.applyCertificationUpdate(id, dto));
+  }
+
+  /**
+   * The read-modify-write half of {@link updateProjectCertifications}; only
+   * ever runs inside {@link serializeCertificationWrite}.
+   *
+   * Conflict policy (#659): certification history is an append-only set, so
+   * concurrent appends commute and are merged, never lost. A client that
+   * needs "nothing changed since I looked" sends `expectedVersion` (the
+   * `totalVersions` it last saw); if the history has moved on and the request
+   * would add something, it is refused with 409 and the current version, so
+   * the client can re-read and decide. A stale request that adds nothing is
+   * answered as the idempotent no-op it is.
+   */
+  private async applyCertificationUpdate(
+    id: number,
+    dto: UpdateProjectCertificationsDto,
+  ): Promise<UpdateCertificationsResponse> {
+    // A retry with the same key that queued behind the original must get the
+    // original's answer, not a second evaluation.
+    if (dto.idempotencyKey) {
+      const cached = await this.redis.get(`project:${id}:idempotency:${dto.idempotencyKey}`);
+      if (cached) {
+        return JSON.parse(cached);
+      }
+    }
+
     const history = await this.getCertificationHistory(id);
     const existingCidSet = new Set(history.map((v) => v.cid));
     const currentVersions = [...history];
+
+    if (dto.expectedVersion !== undefined && dto.expectedVersion !== history.length) {
+      const addsSomething = dto.cids.some((cid) => !existingCidSet.has(cid));
+      if (addsSomething) {
+        throw new ConflictException({
+          message: `Project #${id} certifications are at version ${history.length}, not ${dto.expectedVersion}; re-read and retry`,
+          code: 'CERTIFICATION_VERSION_CONFLICT',
+          expectedVersion: dto.expectedVersion,
+          currentVersion: history.length,
+        });
+      }
+    }
 
     let addedCount = 0;
     let existingCount = 0;
