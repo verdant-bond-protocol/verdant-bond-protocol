@@ -2,11 +2,15 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { AuditService } from '../audit/audit.service';
+import { AuditReceiptService } from '../audit/audit-receipt.service';
+import { SignedAuditReceipt } from '../audit/audit.receipt';
 import { stableStringify } from '../audit/audit.canonical';
 import { PolicyService } from './policy.service';
 import { PolicyConfiguration } from './policy.interface';
@@ -34,7 +38,18 @@ export interface PolicyConfigChangeOutcome {
   changedKeys: string[];
   config: PolicyConfigSnapshot;
   /** Audit evidence for the change; null when nothing changed. */
-  evidence: { sequence: number; hash: string } | null;
+  evidence: PolicyConfigEvidence | null;
+}
+
+export interface PolicyConfigEvidence {
+  sequence: number;
+  hash: string;
+  recordId: string;
+  /**
+   * Ed25519 receipt over the audit entry (#667), verifiable offline with the
+   * published key. Absent when no receipt service is wired or signing failed.
+   */
+  receipt?: SignedAuditReceipt;
 }
 
 const BIGINT_KEYS = ['minSubscriptionAmount', 'maxSubscriptionAmount', 'maxTotalHoldings'] as const;
@@ -67,10 +82,12 @@ export class PolicyConfigChangeService {
   private queue: Promise<unknown> = Promise.resolve();
   /** changeId → fingerprint + outcome, in insertion order (oldest evicted first). */
   private readonly outcomes = new Map<string, { fingerprint: string; outcome: PolicyConfigChangeOutcome }>();
+  private readonly logger = new Logger(PolicyConfigChangeService.name);
 
   constructor(
     private readonly policy: PolicyService,
     private readonly audit: AuditService,
+    @Optional() private readonly receipts?: AuditReceiptService,
   ) {}
 
   getConfiguration(): PolicyConfigSnapshot {
@@ -160,7 +177,9 @@ export class PolicyConfigChangeService {
         throw new ServiceUnavailableException(`Audit evidence could not be recorded (${written.rejectReason}); change not applied`);
       }
       this.policy.updatePolicyConfiguration(updates);
-      evidence = { sequence: written.record.sequence, hash: written.record.hash };
+      evidence = { sequence: written.record.sequence, hash: written.record.hash, recordId: written.record.recordId };
+      const receipt = this.sign(written.record);
+      if (receipt) evidence.receipt = receipt;
     }
 
     const outcome: PolicyConfigChangeOutcome = {
@@ -175,6 +194,21 @@ export class PolicyConfigChangeService {
       this.outcomes.delete(this.outcomes.keys().next().value as string);
     }
     return outcome;
+  }
+
+  /**
+   * The audit entry is the evidence; the receipt is a portable copy of it. A
+   * signing failure is logged and leaves the receipt out rather than undoing
+   * a change the audit chain already records as applied.
+   */
+  private sign(record: Parameters<AuditReceiptService['issue']>[0]): SignedAuditReceipt | undefined {
+    if (!this.receipts) return undefined;
+    try {
+      return this.receipts.issue(record);
+    } catch (error) {
+      this.logger.error(`Could not sign audit receipt for ${record.recordId}: ${(error as Error).message}`);
+      return undefined;
+    }
   }
 
   private async recordRejection(request: PolicyConfigChangeRequest, before: PolicyConfiguration, error: Error): Promise<void> {
