@@ -46,7 +46,9 @@ export class AuthorizationsController {
   @HttpCode(HttpStatus.CREATED)
   grant(@Body() dto: GrantAuthorizationDto, @Req() req: AuthenticatedRequest): AuthorizationGrant {
     try {
-      return this.authorizations.grant(dto.subjectAddress, dto.scope, req.user.walletAddress, dto.ttlMs);
+      return this.authorizations.grant(dto.subjectAddress, dto.scope, req.user.walletAddress, dto.ttlMs, Date.now(), {
+        sensitive: dto.sensitive,
+      });
     } catch (error) {
       toHttpError(error);
     }
