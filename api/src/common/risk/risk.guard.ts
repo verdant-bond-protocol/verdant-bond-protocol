@@ -91,7 +91,11 @@ export class RiskGuard implements CanActivate {
       score: assessment.score,
       band: assessment.band,
       action: assessment.action,
-      reasons: assessment.reasons.map((reason) => reason.signal),
+      reasons: assessment.reasons.map((reason) => ({
+        signal: reason.signal,
+        weight: reason.weight,
+        detail: reason.detail,
+      })),
     };
   }
 
