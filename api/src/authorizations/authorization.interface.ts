@@ -39,8 +39,26 @@ export interface AuthorizationGrant {
   renewedById: string | null;
   revokedAt: string | null;
   revokedBy: string | null;
+  /**
+   * A capability for a sensitive action (#660): capped lifetime, never
+   * self-granted, and renewable only by its grantor. `false` for every grant
+   * created without the flag, so existing grants behave exactly as before.
+   */
+  sensitive: boolean;
   audit: AuthorizationAuditEntry[];
 }
+
+/** Longest a sensitive capability may live, per grant or renewal (#660). */
+export const MAX_SENSITIVE_GRANT_TTL_MS = 60 * 60 * 1000;
+
+export interface GrantOptions {
+  sensitive?: boolean;
+}
+
+/** Why a subject may or may not perform a scoped action right now (#660). */
+export type CapabilityDecision =
+  | { allowed: true; reason: 'active'; grant: AuthorizationGrant }
+  | { allowed: false; reason: 'missing' | 'expired' | 'revoked'; grant?: AuthorizationGrant };
 
 /**
  * A grant as presented in a listing: the record plus the status it actually

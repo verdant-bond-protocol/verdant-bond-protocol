@@ -34,6 +34,7 @@ failure is applied.
 |---|---|---|
 | `invalid_event` | Missing id, aggregate, type, or a non-positive sequence or schema version; unknown event type | Fix or quarantine the event, then resume |
 | `unknown_version` | Event is newer than the code, or an upcaster step is missing | Deploy the newer code or add the upcaster, then resume |
+| `upcast_failed` | An upcaster threw, or returned no payload | Fix the upcaster, then resume |
 | `sequence_gap` | Expected sequence N, found a later one | Backfill the missing events, then resume |
 | `conflicting_duplicate` | Two different events claim the same aggregate and sequence in one replay | Investigate the log; this should never happen |
 | `handler_failed` | The handler threw on every attempt (`maxAttempts`, default 3) | Fix the handler, then resume |
@@ -71,9 +72,22 @@ Bump `version` whenever a projection's logic or state shape changes.
   `UpcasterRegistry` and register an upcaster from the old version. Stored events
   are never rewritten; upcasting works on a copy.
 
+### Loading a persisted snapshot
+
+`ProjectionStore.load(snapshot, actor)` makes a stored snapshot live, for
+example after a restart, so `resume` continues from it instead of from an empty
+projection.
+
+- It returns `loaded` when the snapshot matches the projection's name, version
+  and digest. The snapshot that was live before is kept for `rollback`.
+- It returns `rebuild_required`, and changes nothing, when the snapshot was taken
+  under another projection version or its digest does not match. Call `rebuild`
+  with the full log.
+- A snapshot for a different projection throws `invalid`.
+
 ## Authorization
 
-`replay`, `ProjectionStore.resume`, `rebuild` and `rollback` require an actor with
+`replay`, `ProjectionStore.load`, `resume`, `rebuild` and `rollback` require an actor with
 `isAdmin: true`. Anything else throws `forbidden` before any state is read or
 changed.
 

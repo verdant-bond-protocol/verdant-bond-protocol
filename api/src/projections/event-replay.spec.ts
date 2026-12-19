@@ -360,4 +360,76 @@ describe('versioned event replay (#572)', () => {
       expect(() => store.rollback(ADMIN)).toThrow(/no previous snapshot/);
     });
   });
+
+  describe('upcaster failures and loading a persisted snapshot (#665)', () => {
+    const projection = holdings();
+    const replayer = (reg = registry()) => new EventReplayer(reg);
+
+    it('halts with upcast_failed and keeps the checkpoint when an upcaster throws', () => {
+      const reg = new UpcasterRegistry({ BondIssued: 2, BondRedeemed: 1, Noted: 1 }).register('BondIssued', 1, () => {
+        throw new Error('missing amount');
+      });
+      const result = replayer(reg).replay(
+        projection,
+        [evt('bond-1', 1, 'BondIssued', { amount: 100, currency: 'USD' }), evt('bond-1', 2, 'BondIssued', { amount: 5 }, 1)],
+        ADMIN,
+      );
+      expect(result.status).toBe('failed');
+      expect(result.failure).toMatchObject({ code: 'upcast_failed', sequence: 2 });
+      expect(result.failure!.message).toContain('missing amount');
+      expect(result.snapshot.positions['bond-1']).toBe(1);
+    });
+
+    it('halts with upcast_failed when an upcaster returns nothing', () => {
+      const reg = new UpcasterRegistry({ BondIssued: 2, BondRedeemed: 1, Noted: 1 }).register('BondIssued', 1, () => undefined);
+      const result = replayer(reg).replay(projection, [evt('bond-1', 1, 'BondIssued', { amount: 5 }, 1)], ADMIN);
+      expect(result.failure).toMatchObject({ code: 'upcast_failed' });
+      expect(result.snapshot.positions).toEqual({});
+    });
+
+    const log = () => [
+      evt('bond-1', 1, 'BondIssued', { amount: 100, currency: 'USD' }),
+      evt('bond-1', 2, 'BondRedeemed', { amount: 40 }),
+    ];
+
+    it('loads a persisted snapshot and resumes from it without reapplying events', () => {
+      const saved = replayer().replay(projection, log().slice(0, 1), ADMIN).snapshot;
+      const persisted = JSON.parse(JSON.stringify(saved));
+
+      const store = new ProjectionStore(projection, replayer());
+      expect(store.load(persisted, ADMIN)).toBe('loaded');
+      const result = store.resume(log(), ADMIN);
+      expect(result).toMatchObject({ status: 'completed', applied: 1, duplicates: 1 });
+      expect(store.snapshot!.states['bond-1']).toMatchObject({ issued: 100, redeemed: 40 });
+    });
+
+    it('reports rebuild_required for a stale or altered snapshot and leaves the store unchanged', () => {
+      const saved = replayer().replay(projection, log(), ADMIN).snapshot;
+      const store = new ProjectionStore(projection, replayer());
+
+      expect(store.load({ ...saved, version: projection.version + 1 }, ADMIN)).toBe('rebuild_required');
+      const altered = { ...saved, states: { 'bond-1': { ...saved.states['bond-1'], redeemed: 0 } } };
+      expect(store.load(altered, ADMIN)).toBe('rebuild_required');
+      expect(store.snapshot).toBeUndefined();
+
+      expect(store.rebuild(log(), ADMIN).status).toBe('completed');
+      expect(store.snapshot!.digest).toBe(saved.digest);
+    });
+
+    it('rejects a snapshot for another projection and a non-admin load', () => {
+      const saved = replayer().replay(projection, log(), ADMIN).snapshot;
+      const store = new ProjectionStore(projection, replayer());
+      expect(() => store.load({ ...saved, projection: 'other' }, ADMIN)).toThrow(EventReplayError);
+      expect(() => store.load(saved, USER)).toThrow(/admin/);
+      expect(store.snapshot).toBeUndefined();
+    });
+
+    it('can roll back to the snapshot that was live before a load', () => {
+      const store = new ProjectionStore(projection, replayer());
+      store.rebuild(log().slice(0, 1), ADMIN);
+      const before = store.snapshot!;
+      store.load(replayer().replay(projection, log(), ADMIN).snapshot, ADMIN);
+      expect(store.rollback(ADMIN)).toEqual(before);
+    });
+  });
 });
