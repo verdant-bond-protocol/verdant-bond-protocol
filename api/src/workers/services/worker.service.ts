@@ -1,8 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { JobQueueService } from './job-queue.service';
 import { JobType, JOB_PROCESSING_TIMEOUT_MS } from '../interfaces/job.interface';
 import { TelemetryService } from '../../common/services/telemetry.service';
 import { resolveWorkerConcurrency } from './worker-concurrency';
+import { WorkerCorrelationContextService } from './worker-correlation-context.service';
 
 export interface JobHandler {
   handle(payload: any): Promise<Record<string, any>>;
@@ -19,6 +20,7 @@ export class WorkerService {
   constructor(
     private readonly jobQueue: JobQueueService,
     private readonly telemetry: TelemetryService,
+    @Optional() private readonly correlationContext?: WorkerCorrelationContextService,
   ) {}
 
   registerHandler(jobType: JobType, handler: JobHandler): void {
@@ -60,7 +62,13 @@ export class WorkerService {
           setTimeout(() => reject(new Error('Job processing timeout')), JOB_PROCESSING_TIMEOUT_MS),
         );
 
-        const result = await Promise.race([handler.handle(job.payload.data), timeoutPromise]);
+        // Every attempt, first or retry, runs under the job's own correlation
+        // id (#657), so handler logs and any job it enqueues share it.
+        const run = () => handler.handle(job.payload.data);
+        const attempt = this.correlationContext
+          ? this.correlationContext.executeWithContext(job, run)
+          : run();
+        const result = await Promise.race([attempt, timeoutPromise]);
         await this.jobQueue.markSuccess(job.id, result as Record<string, any>);
 
         this.telemetry.emit({

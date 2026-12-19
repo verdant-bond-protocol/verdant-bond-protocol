@@ -18,6 +18,7 @@ const CONTRACT_REMEDIATION: Record<ContractRetryStrategy, string> = {
 };
 import { ErrorCode, ErrorTaxonomy, DomainException, problemTypeUri, remediationFor } from '../errors/error-codes';
 import { ApiProblemException } from '../errors/problem-exception';
+import { resolveRequestCorrelationId } from '../services/correlation-id.service';
 
 type ProblemDetail = {
   type: string;
@@ -166,7 +167,7 @@ export class Rfc7807ExceptionFilter implements ExceptionFilter {
       detail,
       code,
       instance: request.url,
-      correlationId: (request as any).correlationId || (request as any).requestId,
+      correlationId: resolveRequestCorrelationId(request),
       timestamp: new Date().toISOString(),
       retryable,
       remediation,
