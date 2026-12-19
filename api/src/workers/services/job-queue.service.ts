@@ -2,11 +2,13 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Optional,
   Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { RedisService } from '../../common/services/redis.service';
+import { CorrelationIdService, normalizeCorrelationId } from '../../common/services/correlation-id.service';
 import {
   Job,
   JobPayload,
@@ -113,12 +115,27 @@ export class JobQueueService {
   private readonly limits: QueueLimits;
   private readonly idempotencyTtlSeconds: number;
 
-  constructor(private readonly redis: RedisService) {
+  constructor(
+    private readonly redis: RedisService,
+    @Optional() private readonly correlation?: CorrelationIdService,
+  ) {
     this.limits = resolveQueueLimits();
     this.idempotencyTtlSeconds = positiveInt(
       process.env.JOB_IDEMPOTENCY_TTL_SECONDS,
       IDEMPOTENCY_TTL_SECONDS,
     );
+  }
+
+  /**
+   * The id a new job carries for its whole life, retries and dead-lettering
+   * included (#657): the producer's explicit id if valid, else the id of the
+   * request (or job) that is enqueuing it, else a new one.
+   */
+  private correlationIdFor(payload: { correlationId?: string }): string {
+    const explicit = normalizeCorrelationId(payload.correlationId);
+    if (explicit) return explicit;
+    const active = normalizeCorrelationId(this.correlation?.getContext()?.correlationId);
+    return active ?? crypto.randomUUID();
   }
 
   /**
@@ -339,7 +356,7 @@ export class JobQueueService {
       payload,
       retries: 0,
       maxRetries,
-      correlationId: payload.correlationId ?? crypto.randomUUID(),
+      correlationId: this.correlationIdFor(payload),
       createdAt: new Date(),
     };
     if (admittedFor) job.admittedFor = admittedFor;

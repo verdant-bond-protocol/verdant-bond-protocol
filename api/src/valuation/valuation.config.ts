@@ -39,6 +39,8 @@ const feedsSchema = z.array(
     id: z.string().min(1),
     url: z.string().url(),
     creditTypes: z.array(creditType).min(1),
+    /** Local development only: lets the feed resolve to a private or loopback address. */
+    allowPrivateNetwork: z.boolean().optional(),
   }),
 );
 

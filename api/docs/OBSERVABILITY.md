@@ -120,6 +120,62 @@ x-correlation-id: req-abc123-def456
 ### In Logs
 All events with the same correlationId belong to one logical request.
 
+### End-to-end propagation (#657)
+
+One id per request, resolved once by `resolveRequestCorrelationId` and stored
+on `request.correlationId`. Every layer reads that, so they cannot disagree:
+
+| Where | What carries the id |
+|---|---|
+| Response | `x-correlation-id` header, success and error alike |
+| Handlers | `CorrelationIdService.getCurrentId()` (AsyncLocalStorage context) |
+| Request and error logs | `correlationId` field |
+| Problem details (RFC 7807) | `correlationId` member, including guard rejections (401/403) that happen before any interceptor runs |
+| Jobs | `job.correlationId`; defaults to the enqueuing request's id |
+| Workers | handlers run inside the job's correlation context |
+
+Edge cases:
+
+- **Unsafe incoming ids.** An incoming id is accepted only if it matches
+  `[A-Za-z0-9._:-]{1,128}`. Anything else (spaces, quotes, markup, an id longer
+  than 128 characters, repeated headers) is replaced with a fresh UUID and never
+  echoed back or logged, so a client cannot forge log lines through it.
+- **Retries.** A client retry that sends the same `x-correlation-id` is
+  correlated with the first attempt. A job keeps its id through every retry and
+  into the dead-letter queue, so a replay from the DLQ can be traced back to the
+  request that caused it.
+- **Explicit producer ids.** A producer may pass `correlationId` to `enqueue`,
+  and that id wins. A malformed one is refused at admission, which was already
+  the behaviour.
+- **Outside a request** (cron, CLI): the job gets a fresh UUID.
+
+Rollback: the changes are additive. Clients see the same header as before, and
+the job schema is unchanged, so reverting needs no migration.
+
+## Log and export redaction (#658)
+
+Request and error logs go through `redactLogValue` / `redactLogObject`:
+
+- Values under sensitive keys are replaced with `[REDACTED]`. The keys are:
+  password, secret, token, authorization, cookie, api key, private key, seed,
+  mnemonic, session and credential.
+- Secrets inside free text are masked wherever they appear, including the
+  request URL and error messages:
+  - Stellar secret seeds (`S…`, 56 characters) become `[REDACTED]`;
+  - `Bearer <token>` becomes `Bearer [REDACTED]`;
+  - JWTs become `[REDACTED]`.
+- Stellar public addresses are shortened to `GABC…WXYZ`.
+- Circular references become `"[Circular]"` instead of overflowing the stack
+  inside the error handler. A shared object that is not a cycle is redacted at
+  each place it appears.
+- Redaction is deterministic, so a retried request logs identical redacted
+  output.
+
+Exports are covered by `ExportStreamPipeline.sanitizeRecordForCaller`. Its
+behaviour is unchanged; it is now pinned by `common/privacy/privacy-redaction.spec.ts`.
+That spec covers role-based stripping and masking, unknown roles refused,
+cross-owner and owner-less records refused, and prototype-pollution keys dropped.
+
 ## Critical Operations Tracked
 
 The following operations are monitored for latency, failure rate, and business health:
