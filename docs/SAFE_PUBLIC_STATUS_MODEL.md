@@ -121,3 +121,24 @@ curl -X POST https://api.verdantbond.org/status/component/dex-settlement \
 - The public `StatusReport` schema maintains `schemaVersion: 1`.
 - Existing unauthenticated consumers reading `overallStatus`, `components`, `incidents`, and `maintenanceWindows` continue to function without breaking schema changes.
 - New fields (`isMutationAllowed`, `publicNotice`, component status `'paused'`) are additive.
+
+## Live dependency health (#668)
+
+`GET /status` lists the dependencies tracked by the health service as
+components, next to `cache`. It reads the health service's cached, redacted
+public report, so polling the status page never triggers fresh probes.
+
+| Dependency state | Tier | Component status |
+|---|---|---|
+| operational | any | operational |
+| degraded or unknown | any | degraded |
+| down | critical | down |
+| down | degraded-safe | degraded |
+
+- Informational dependencies are not listed.
+- A dependency that is down because one it depends on is down carries a notice
+  naming that upstream, for example `Affected by database.`
+- An operator override set with `setComponentStatus` still wins, so a planned
+  maintenance notice is never replaced by the live state.
+- If dependency health cannot be read at all, a single `dependency-checks`
+  component shows as degraded. No probe error text reaches the feed.
