@@ -8,12 +8,13 @@ guarded route, and refresh now check both.
 
 | File | Purpose |
 |------|---------|
-| `api/src/auth/session-revocation.interface.ts` | `SessionClaims`, `canRevokeSessions()` authorization rule, epoch TTL. |
-| `api/src/auth/session.service.ts` | Epoch bump (`revokeAll`), jti deny-list (`revokeToken`), `assertActive()`, Redis + in-process mirror. |
-| `api/src/auth/auth.service.ts` | Stamps `sv`/`jti` on access + refresh tokens; refresh refuses stale sessions. |
+| `api/src/auth/session-revocation.interface.ts` | `SessionClaims`, revocation authorization (`canRevokeSessions()`), security-event taxonomy/authorization (`canTriggerSecurityInvalidation()`), epoch TTL. |
+| `api/src/auth/session.service.ts` | Epoch bump (`revokeAll`), jti deny-list (`revokeToken`), `assertActive()`, security-event invalidation (`invalidateOnSecurityEvent()`), Redis + in-process mirror. |
+| `api/src/auth/auth.service.ts` | Stamps `sv`/`jti` on access + refresh tokens; refresh refuses stale sessions; escalates refresh-token reuse to security-event invalidation. |
 | `api/src/auth/jwt.strategy.ts` | Calls `assertActive()` for every JWT-guarded route. |
-| `api/src/auth/auth.controller.ts` | `POST /auth/logout`, `POST /auth/sessions/revoke/:address`. |
-| `api/src/auth/session.service.spec.ts` | 14 tests: normal / failure / retry / authorization. |
+| `api/src/auth/auth.controller.ts` | `POST /auth/logout`, `POST /auth/sessions/revoke/:address`, `POST /auth/sessions/security-invalidate`; KYC rejection/expiry triggers security-event invalidation. |
+| `api/src/auth/session.service.spec.ts` | Session revocation tests: normal / failure / retry / authorization. |
+| `api/src/auth/security-event-session-invalidation.spec.ts` | Security-event invalidation tests: normal / failure / retry / authorization. |
 
 ## Semantics
 
@@ -34,8 +35,27 @@ guarded route, and refresh now check both.
 |-------|-------|--------|
 | `POST /auth/logout` | JWT | Revokes the caller's own sessions. |
 | `POST /auth/sessions/revoke/:address` | JWT | Revokes another wallet's sessions; allowed only for self, a maintainer/admin role, or the `auth:sessions:revoke` / `manage_incidents` permission. Enforced twice (controller + service). |
+| `POST /auth/sessions/security-invalidate` | JWT | Applies a security-event invalidation for a target wallet. Requires privileged incident/admin authority, or self-service only for `KEY_COMPROMISE` / `SUSPICIOUS_ACTIVITY` on the caller's own address. |
 
-## Paths covered by tests
+## Security-event session invalidation
+
+`SessionService.invalidateOnSecurityEvent(...)` applies security-event-driven
+session invalidation with deterministic `eventId` deduplication.
+
+- **Event types:** `KEY_COMPROMISE`, `ROLE_CHANGE`, `KYC_REVOKED`,
+  `SANCTIONS_MATCH`, `REFRESH_TOKEN_REUSE`, `SUSPICIOUS_ACTIVITY`,
+  `ADMIN_LOCKOUT`.
+- **Scope:** `all_sessions` (default) bumps the target wallet epoch, invalidating
+  every token minted at an older `sv`. `single_session` revokes one `jti` only.
+- **Authorization:** maintainers/admins or `auth:sessions:revoke` /
+  `manage_incidents` permission holders may trigger any supported event for any
+  target. A wallet owner may self-trigger only `KEY_COMPROMISE` or
+  `SUSPICIOUS_ACTIVITY` for their own address.
+- **Automatic hooks:** refresh-token reuse escalates to a `REFRESH_TOKEN_REUSE`
+  security event; KYC rejection/expiry in the auth controller escalates to
+  `KYC_REVOKED` invalidation for the target wallet.
+
+### Paths covered by tests
 
 - **Normal:** a freshly issued token passes; legacy tokens pass at epoch 0;
   revoking one session leaves siblings intact.
@@ -46,6 +66,16 @@ guarded route, and refresh now check both.
   the in-process mirror still enforces recent revocations while Redis is down.
 - **Authorization:** self/admin/permission allowed, stranger forbidden with no
   side effect; `JwtStrategy` rejects a stale token on any guarded route.
+- **Security-event normal:** `KEY_COMPROMISE` bumps epoch and records auditable
+  history; `single_session` revokes only the targeted `jti`; refresh-token reuse
+  and KYC rejection/expiry trigger automatic invalidation.
+- **Security-event failure:** malformed inputs return 400; Redis outage fails
+  closed with 503 and does not consume the `eventId`.
+- **Security-event retry:** replaying the same `eventId` after recovery returns
+  `status: 'deduplicated'` in O(1) without bumping the epoch again.
+- **Security-event authorization:** privileged actors may act on any target;
+  self-service is limited to own-wallet containment events; unauthorized calls
+  have no side effect.
 
 ## Edge cases
 
@@ -64,6 +94,17 @@ guarded route, and refresh now check both.
 - **Outage policy:** default is **fail closed** — if neither Redis nor the
   mirror can answer, requests get 503 rather than accepting a possibly revoked
   token. `SESSION_REVOCATION_FAIL_OPEN=true` flips this to availability-first.
+- **Security-event idempotency:** `eventId` is deterministic deduplication key.
+  A replay returns the original record as `deduplicated` and does not bump the
+  epoch again, preventing accidental invalidation of sessions created after a
+  legitimate rotation.
+- **Event/target binding:** the same `eventId` cannot be reused for a different
+  target wallet; mismatches are rejected.
+- **Single-session scope:** `scope: 'single_session'` requires `jti`; it denies
+  only that session and leaves sibling sessions active.
+- **Fail-closed event handling:** when Redis is unavailable and fail-open is not
+  enabled, security-event invalidation returns 503 without recording the event
+  as processed, so the same `eventId` can be retried safely after recovery.
 
 ## Recovery / rollback behaviour
 
@@ -76,6 +117,17 @@ guarded route, and refresh now check both.
 - In fail-open mode a revocation attempted during an outage is mirrored in the
   process only. When Redis recovers, operators should replay the revocation so
   other instances learn it (the operation is idempotent).
+- **Security-event recovery:** retry the same `eventId` after a 503/outage. If
+  the event was already applied, the service returns the recorded deduplicated
+  result (no extra epoch bump). If a wrong target/event payload was used with a
+  new `eventId`, apply a corrective security event with a new `eventId`; do not
+  reuse the old key for a different target.
+- **Security-event rollback/containment:** there is no un-revoke. Affected users
+  re-authenticate to receive tokens at the current epoch. To disable automatic
+  security-event hooks in an emergency, remove the specific hook calls
+  (refresh-reuse / KYC rejection escalation) behind a controlled deploy; keep
+  `assertActive()` enforcement unless intentionally rolling back the whole
+  revocation feature as described below.
 - To roll back the *feature* in an emergency: remove the `assertActive()` call
   from `JwtStrategy.validate` behind a feature flag; existing tokens (which now
   carry `sv`/`jti`) remain valid JWTs, so this is a safe, reversible switch.
