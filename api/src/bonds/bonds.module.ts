@@ -11,6 +11,7 @@ import { MaturedBondArchivalService } from './matured-bond-archival.service';
 import { LiabilityReserveAlertService } from './liability-reserve-alert.service';
 import { SubscriptionCancellationService } from './subscription-cancellation.service';
 import { HolderDistributionBudgetService } from './holder-distribution-budget.service';
+import { CouponBacktestService } from './coupon-backtest.service';
 
 @Module({
   imports: [OracleModule, ComplianceModule],
@@ -25,6 +26,7 @@ import { HolderDistributionBudgetService } from './holder-distribution-budget.se
     LiabilityReserveAlertService,
     SubscriptionCancellationService,
     HolderDistributionBudgetService,
+    CouponBacktestService,
   ],
   exports: [
     BondsService,
@@ -36,6 +38,7 @@ import { HolderDistributionBudgetService } from './holder-distribution-budget.se
     LiabilityReserveAlertService,
     SubscriptionCancellationService,
     HolderDistributionBudgetService,
+    CouponBacktestService,
   ],
 })
 export class BondsModule {}

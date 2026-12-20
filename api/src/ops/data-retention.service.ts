@@ -198,6 +198,7 @@ type EvidenceHolds = string[] | null;
 
 @Injectable()
 export class DataRetentionService {
+  private readonly inFlightDeletes = new Set<string>();
   private readonly logger = new Logger(DataRetentionService.name);
   private readonly dataDir: string;
   private readonly fileFs: typeof fs.promises;
@@ -819,9 +820,15 @@ export class DataRetentionService {
           continue;
         }
 
-        this.logger.log(`Deleting expired ${type} record: ${file} (Age: ${ageInDays.toFixed(1)} days)`);
-        await this.fileFs.unlink(filePath);
-        result.deleted++;
+        if (this.inFlightDeletes.has(filePath)) continue;
+        this.inFlightDeletes.add(filePath);
+        try {
+          this.logger.log(`Deleting expired ${type} record: ${file} (Age: ${ageInDays.toFixed(1)} days)`);
+          await this.fileFs.unlink(filePath);
+          result.deleted++;
+        } finally {
+          this.inFlightDeletes.delete(filePath);
+        }
       } catch (err) {
         // Already removed by a concurrent or earlier run: the goal is met.
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;

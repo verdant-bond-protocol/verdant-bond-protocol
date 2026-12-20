@@ -22,6 +22,7 @@ describe('Release readiness gate checks (#737)', () => {
     ORACLE: 'CAAORACLECONSUMERADDRESS1234567890',
     CREDIT: 'CAACREDITRETIREMENTADDRESS1234567890',
     REGISTRY: 'CAAPROJECTREGISTRYADDRESS1234567890',
+    GOV: 'CAAAGOVERNANCEADDRESS1234567890',
   };
 
   const adminActor = {
@@ -43,6 +44,7 @@ describe('Release readiness gate checks (#737)', () => {
   let service: ReleaseGateService;
 
   beforeEach(async () => {
+    process.env.GOVERNANCE_CONTRACT_ADDRESS = MOCK_ADDR.GOV;
     mockConfigService = {
       getBondIssuerAddress: jest.fn().mockReturnValue(MOCK_ADDR.BOND),
       getCouponEngineAddress: jest.fn().mockReturnValue(MOCK_ADDR.COUPON),

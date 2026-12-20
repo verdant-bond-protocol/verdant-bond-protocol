@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 
 export interface TelemetryFields {
   operation: string;
@@ -109,7 +109,7 @@ export class TelemetryService {
     activeLabelsByMetric: {},
   };
 
-  constructor(config: TelemetryConfig = {}) {
+  constructor(@Optional() config: TelemetryConfig = {}) {
     this.maxLabelCardinality = config.maxLabelCardinality ?? 100;
     this.sampleRateSuccess = config.sampleRateSuccess ?? 1.0;
     this.highVolumeThresholdPerMin = config.highVolumeThresholdPerMin ?? 1000;

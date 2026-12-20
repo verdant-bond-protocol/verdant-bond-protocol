@@ -86,7 +86,7 @@ export class DependencyFallbackService {
     if (healthy) {
       this.recordSuccess(dependency, Date.now() - (responseTime || 0));
     } else {
-      this.recordFailure(dependency, new Error(error), undefined);
+      void this.recordFailure(dependency, new Error(error), undefined).catch(() => undefined);
     }
 
     this.telemetry.recordMetric(`dependency.health.${dependency}`, healthy ? 1 : 0, {
@@ -97,10 +97,10 @@ export class DependencyFallbackService {
   /**
    * Cache a response for use as fallback data.
    */
-  cacheResponse(key: string, data: any, ttl: number): void {
+  cacheResponse(key: string, data: any, _ttl?: number): void {
     this.cachedResponses.set(key, {
       data,
-      timestamp: new Date(Date.now() + ttl * 1000),
+      timestamp: new Date(),
     });
   }
 
@@ -114,7 +114,7 @@ export class DependencyFallbackService {
     }
 
     const age = (Date.now() - cached.timestamp.getTime()) / 1000;
-    if (maxAgeSeconds && age > maxAgeSeconds) {
+    if (maxAgeSeconds !== undefined && age >= maxAgeSeconds) {
       this.cachedResponses.delete(key);
       return null;
     }

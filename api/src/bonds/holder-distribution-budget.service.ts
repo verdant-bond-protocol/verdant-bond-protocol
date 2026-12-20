@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Role } from '../auth/rbac';
@@ -234,7 +235,7 @@ export class HolderDistributionBudgetService {
   private readonly heapUsedBytes: () => number;
   private readonly sleepMs: (ms: number) => Promise<void>;
 
-  constructor(hooks?: BudgetRuntimeHooks) {
+  constructor(@Optional() hooks?: BudgetRuntimeHooks) {
     this.nowMs = hooks?.nowMs ?? (() => performance.now());
     this.heapUsedBytes = hooks?.heapUsedBytes ?? (() => process.memoryUsage().heapUsed);
     this.sleepMs =
