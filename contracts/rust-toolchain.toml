@@ -1,5 +1,5 @@
 [toolchain]
 channel = "1.97.1"
 components = ["rustc", "cargo", "rust-std", "rust-src", "rustfmt", "clippy"]
-targets = ["wasm32-unknown-unknown"]
+targets = ["wasm32v1-none", "wasm32-unknown-unknown"]
 profile = "minimal"
