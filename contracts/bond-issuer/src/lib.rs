@@ -1312,6 +1312,7 @@ mod test {
     mod transfer_preflight_test { include!("transfer_preflight_test.rs"); }
     mod subscription_auction_test { include!("subscription_auction_test.rs"); }
     mod subscription_fairness_test { include!("subscription_fairness_test.rs"); }
+    mod lifecycle_smoke_test { include!("lifecycle_smoke_test.rs"); }
     use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, vec, BytesN};
 
     fn create_project_id(env: &Env, value: u8) -> BytesN<32> {
