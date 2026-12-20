@@ -33,6 +33,9 @@ fn make_bond_config(env: &Env, project_id: BytesN<32>, total_supply: i128) -> Bo
         credit_type: CreditType::Carbon,
         maturity_date: 3_000_000,
         total_supply,
+        credit_vintage: 2026,
+        serial_number_start: 1,
+        serial_number_end: 10_000,
     }
 }
 
@@ -201,7 +204,7 @@ proptest! {
         balances in holder_balance_distribution_strategy(),
     ) {
         let env = Env::default();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         env.mock_all_auths_allowing_non_root_auth();
 
         let admin = Address::generate(&env);
@@ -309,7 +312,7 @@ proptest! {
 
         let mut sum_accrued: i128 = 0;
         for holder in &holders {
-            let accrued = contracts.ce_client.accrued_credits(&bond_id, holder);
+            let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
             prop_assert!(accrued >= 0, "Accrued credits must be non-negative");
             sum_accrued += accrued;
         }
@@ -351,7 +354,7 @@ proptest! {
         balances in proptest::collection::vec(10i128..10_000i128, 2..5),
     ) {
         let env = Env::default();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         env.mock_all_auths_allowing_non_root_auth();
 
         let admin = Address::generate(&env);
@@ -414,7 +417,7 @@ proptest! {
         prop_assert_eq!(dist.credits_per_token, credits_per_token);
 
         for (holder, balance) in holders.iter().zip(balances.iter()) {
-            let accrued = contracts.ce_client.accrued_credits(&bond_id, holder);
+            let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
             let expected_floor = (credits_per_token * balance) / FIXED_POINT;
             prop_assert_eq!(accrued, expected_floor);
         }
@@ -429,7 +432,7 @@ proptest! {
         balances in proptest::collection::vec(50i128..5_000i128, 2..4),
     ) {
         let env = Env::default();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         env.mock_all_auths_allowing_non_root_auth();
 
         let admin = Address::generate(&env);
@@ -501,7 +504,7 @@ proptest! {
 
         let mut sum_actual_accrued: i128 = 0;
         for (idx, holder) in holders.iter().enumerate() {
-            let actual = contracts.ce_client.accrued_credits(&bond_id, holder);
+            let actual = contracts.ce_client.escrowed_credits(&bond_id, holder);
             prop_assert_eq!(actual, expected_holder_accrued[idx]);
             sum_actual_accrued += actual;
         }

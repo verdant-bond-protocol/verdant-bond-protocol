@@ -62,6 +62,9 @@ jobs:
       - name: Install
         run: npm ci
         working-directory: api
+      - name: Install oracle dependencies for shared adapters
+        run: npm ci
+        working-directory: oracle
       - name: Lint
         run: npm run lint
         working-directory: api

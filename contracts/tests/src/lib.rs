@@ -701,7 +701,7 @@ mod integration {
     mod dex {
         use super::*;
 
-        fn configure_market(
+        pub(super) fn configure_market(
             env: &Env,
             contracts: &TestContracts,
             admin: &Address,
@@ -1425,12 +1425,12 @@ mod integration {
 
             // Every contract's admin nonce is independent, so each hand-over is
             // that admin's first call on that contract.
-            contracts.pr_client.set_admin(&admin, &gov_addr);
-            contracts.bi_client.set_admin(&admin, &gov_addr);
-            contracts.oc_client.set_admin(&admin, &gov_addr);
-            contracts.ce_client.set_admin(&admin, &gov_addr);
+            contracts.pr_client.set_admin(&admin, &gov_addr, &0);
+            contracts.bi_client.set_admin(&admin, &gov_addr, &0);
+            contracts.oc_client.set_admin(&admin, &gov_addr, &0);
+            contracts.ce_client.set_admin(&admin, &gov_addr, &0);
             contracts.dr_client.set_admin(&admin, &gov_addr);
-            contracts.cr_client.set_admin(&admin, &gov_addr);
+            contracts.cr_client.set_admin(&admin, &gov_addr, &0);
 
             let targets = [
                 contracts.pr_client.address.clone(),
@@ -1541,7 +1541,7 @@ mod integration {
                     .bi_client
                     .subscribe(&alice, &bond_id, &order_amount, &0);
 
-                configure_market(&env, &contracts, &admin, bond_id, price);
+                super::dex::configure_market(&env, &contracts, &admin, bond_id, price);
                 let quote = Symbol::new(&env, "USDC");
                 let order_id = contracts.dr_client.list_bond_tokens(
                     &alice,
@@ -1676,7 +1676,7 @@ mod integration {
                 let mut distributed = 0i128;
                 for (holder, &amount) in holders.iter().zip(balances.iter()) {
                     let expected = total_credits * amount / total_subscribed;
-                    let accrued = contracts.ce_client.accrued_credits(&bond_id, holder);
+                    let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
                     let cpt = if total_credits > 0 {
                         total_credits * nbbs_coupon_engine::FIXED_POINT / total_subscribed
                     } else {
@@ -1839,9 +1839,17 @@ mod integration {
                 .oc_client
                 .verify_report(&second_verifier, &report_id, &1);
 
+            contracts
+                .ce_client
+                .register_bond(&admin, &bond_id, &project_id, &0);
+            let holders = soroban_sdk::vec![&env, bob.clone(), charlie.clone()];
+            let dist_result = contracts
+                .ce_client
+                .distribute_coupon(&admin, &bond_id, &0, &holders, &report_id, &1);
+
             let u = nbbs_coupon_engine::CREDIT_MINOR_UNITS;
-            let bob_accrued = contracts.ce_client.accrued_credits(&bond_id, &bob);
-            let charlie_accrued = contracts.ce_client.accrued_credits(&bond_id, &charlie);
+            let bob_accrued = contracts.ce_client.escrowed_credits(&bond_id, &bob);
+            let charlie_accrued = contracts.ce_client.escrowed_credits(&bond_id, &charlie);
             let undistributed = contracts.ce_client.get_undistributed_total(&bond_id);
             let total_issued = bob_accrued + charlie_accrued + undistributed;
 
@@ -1898,7 +1906,7 @@ mod integration {
             let bob_retired = contracts.cr_client.get_total_retired(&bob);
             assert_eq!(bob_retired, bob_accrued);
             let charlie_retired = contracts.cr_client.get_total_retired(&charlie); // 0
-            let charlie_remaining = contracts.ce_client.accrued_credits(&bond_id, &charlie);
+            let charlie_remaining = contracts.ce_client.escrowed_credits(&bond_id, &charlie);
 
             assert_eq!(
                 bob_retired
