@@ -1,5 +1,7 @@
-import { Controller, Post, Get, Param, Body, UseGuards, Req, ForbiddenException } from '@nestjs/common';
+import { Controller, Post, Get, Param, Body, UseGuards, Req, ForbiddenException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { JobQueueService, BackpressureStatus } from '../services/job-queue.service';
+import { WorkerService } from '../services/worker.service';
+import { WorkerBackpressureStats } from '../services/worker-concurrency';
 import { JobPayload, Job, JobType } from '../interfaces/job.interface';
 import {
   JobRecoveryAuditEntry,
@@ -27,7 +29,10 @@ export const SELF_SERVICE_JOB_TYPES: ReadonlySet<JobType> = new Set([
 
 @Controller('api/v1/jobs')
 export class JobsController {
-  constructor(private readonly jobQueue: JobQueueService) {}
+  constructor(
+    private readonly jobQueue: JobQueueService,
+    @Optional() private readonly workerService?: WorkerService,
+  ) {}
 
   /**
    * The submitting identity always comes from the token, never the body, so a
@@ -45,6 +50,38 @@ export class JobsController {
     }
 
     return this.jobQueue.enqueue({ ...payload, userId: caller }, undefined, { privileged });
+  }
+
+
+  @Get('worker/status')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async getWorkerStatus(): Promise<WorkerBackpressureStats> {
+    if (!this.workerService) {
+      throw new ServiceUnavailableException('WorkerService is not configured');
+    }
+    return this.workerService.getBackpressureStats();
+  }
+
+  @Post('worker/pause')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async pauseWorker(@Req() req: any): Promise<WorkerBackpressureStats> {
+    if (!this.workerService) {
+      throw new ServiceUnavailableException('WorkerService is not configured');
+    }
+    const id: string = req?.user?.walletAddress ?? req?.user?.sub ?? 'admin';
+    const role: string = req?.user?.role ?? 'admin';
+    return this.workerService.pauseWorker({ id, role });
+  }
+
+  @Post('worker/resume')
+  @UseGuards(JwtAuthGuard, AdminGuard)
+  async resumeWorker(@Req() req: any): Promise<WorkerBackpressureStats> {
+    if (!this.workerService) {
+      throw new ServiceUnavailableException('WorkerService is not configured');
+    }
+    const id: string = req?.user?.walletAddress ?? req?.user?.sub ?? 'admin';
+    const role: string = req?.user?.role ?? 'admin';
+    return this.workerService.resumeWorker({ id, role });
   }
 
   @Get(':jobId')

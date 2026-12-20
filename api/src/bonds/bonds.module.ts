@@ -9,6 +9,7 @@ import { HolderIndexService } from './holder-index.service';
 import { StaleIndexDetectionService } from './stale-index-detection.service';
 import { MaturedBondArchivalService } from './matured-bond-archival.service';
 import { LiabilityReserveAlertService } from './liability-reserve-alert.service';
+import { PreDistributionReserveAlertService } from './pre-distribution-reserve-alert.service';
 import { SubscriptionCancellationService } from './subscription-cancellation.service';
 
 @Module({
@@ -22,6 +23,7 @@ import { SubscriptionCancellationService } from './subscription-cancellation.ser
     StaleIndexDetectionService,
     MaturedBondArchivalService,
     LiabilityReserveAlertService,
+    PreDistributionReserveAlertService,
     SubscriptionCancellationService,
   ],
   exports: [
@@ -32,6 +34,7 @@ import { SubscriptionCancellationService } from './subscription-cancellation.ser
     StaleIndexDetectionService,
     MaturedBondArchivalService,
     LiabilityReserveAlertService,
+    PreDistributionReserveAlertService,
     SubscriptionCancellationService,
   ],
 })

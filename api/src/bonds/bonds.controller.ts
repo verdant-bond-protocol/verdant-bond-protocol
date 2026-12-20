@@ -48,6 +48,10 @@ import { CouponBacktestService, PerformanceDataset, BacktestReport } from './cou
 import { MaturedBondArchivalService, ArchiveBondDto, RestoreBondDto, ArchivalResult, RestoreResult, BondRestoreVerificationReport } from './matured-bond-archival.service';
 import { Optional } from '@nestjs/common';
 import {
+  PreDistributionReserveAlertService,
+  PreDistributionCheckResult,
+} from './pre-distribution-reserve-alert.service';
+import {
   SubscriptionCancellationService,
   CancelSubscriptionDto,
   SubscriptionCancellationReceipt,
@@ -63,6 +67,7 @@ export class BondsController {
     private readonly backtestService: CouponBacktestService,
     @Optional() private readonly archivalService?: MaturedBondArchivalService,
     @Optional() private readonly cancellationService?: SubscriptionCancellationService,
+    @Optional() private readonly preDistributionAlerts?: PreDistributionReserveAlertService,
   ) {}
 
   @Post()
@@ -413,6 +418,67 @@ export class BondsController {
     }
     return this.archivalService.getArchivalLifecycle(id);
   }
+
+  @Post(':id/reserve-alert/pre-distribution')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @HttpCode(HttpStatus.OK)
+  async evaluatePreDistributionReserve(
+    @Param('id', ParseIntPipe) id: number,
+    @Body()
+    body: {
+      periodIndex: number;
+      scheduledAt: string | number;
+      requiredAmount: string;
+      availableReserves: string;
+      leadTimeSeconds?: number;
+      reason?: string;
+    },
+  ): Promise<PreDistributionCheckResult> {
+    if (!this.preDistributionAlerts) {
+      throw new NotFoundException('PreDistributionReserveAlertService is not available');
+    }
+    return this.preDistributionAlerts.evaluateScheduledDistribution({
+      bondId: id,
+      periodIndex: body.periodIndex,
+      scheduledAt: body.scheduledAt,
+      requiredAmount: BigInt(body.requiredAmount),
+      availableReserves: BigInt(body.availableReserves),
+      leadTimeSeconds: body.leadTimeSeconds,
+      reason: body.reason,
+    });
+  }
+
+  @Get(':id/reserve-alert/pre-distribution')
+  @UseGuards(JwtAuthGuard)
+  async getPreDistributionReserveReadiness(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('periodIndex', ParseIntPipe) periodIndex: number,
+  ): Promise<PreDistributionCheckResult | null> {
+    if (!this.preDistributionAlerts) {
+      throw new NotFoundException('PreDistributionReserveAlertService is not available');
+    }
+    return this.preDistributionAlerts.getReadiness(id, periodIndex);
+  }
+
+  @Post(':id/reserve-alert/override')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @HttpCode(HttpStatus.OK)
+  async approvePreDistributionOverride(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { periodIndex: number; role?: string; reason: string },
+    @Req() req: any,
+  ): Promise<PreDistributionCheckResult> {
+    if (!this.preDistributionAlerts) {
+      throw new NotFoundException('PreDistributionReserveAlertService is not available');
+    }
+    const actor = req.user?.walletAddress ?? req.user?.sub ?? 'operator';
+    const role = body.role ?? req.user?.role ?? 'admin';
+    return this.preDistributionAlerts.approveDeficitOverride(id, body.periodIndex, {
+      actor,
+      role,
+      reason: body.reason,
+    });
+  }
 }
-
-
