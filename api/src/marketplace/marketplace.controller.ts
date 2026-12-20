@@ -1,3 +1,4 @@
+import { assertOrderTimestamps } from './order-timestamp';
 import {
   Controller, Get, Post, Put, Delete, Body, Param, Query, Req,
   HttpCode, HttpStatus, ParseIntPipe, UseGuards, NotFoundException, BadRequestException, ForbiddenException,
@@ -86,6 +87,7 @@ export class MarketplaceController {
     @Req() req: any,
   ): Promise<OrderResponse> {
     const buyerAddress = req.headers['x-wallet-address'] as string;
+    assertOrderTimestamps({ signedAt: dto.signedAt, expiresAt: dto.expiresAt }, Date.now());
     return this.dexService.buyBondTokens(dto, buyerAddress);
   }
 
