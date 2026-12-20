@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Body, Req,
+  Controller, Get, Post, Body, Req, Query,
   HttpCode, HttpStatus, UseGuards, Param, NotFoundException, ForbiddenException,
 } from '@nestjs/common';
 import { AuthService } from './auth.service';
@@ -9,7 +9,8 @@ import { VerifySignatureDto } from './dto/verify-signature.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { AuthenticatedRequest } from '../common/interfaces/authenticated-request.interface';
-import { KycAuditEntry, KycRecord, KycStatus, KycStatusSource } from '../common/interfaces/authenticated-request.interface';
+import { KycAuditEntry, KycDecisionHistoryResponse, KycEvidenceReference, KycProvenanceVerificationResult, KycRecord, KycStatus, KycStatusSource } from '../common/interfaces/authenticated-request.interface';
+import { Permission, Role, RolePermissions } from './rbac';
 import {
   ChallengeResponse,
   AuthTokenResponse,
@@ -29,9 +30,23 @@ interface UpdateKycBody {
   status: KycStatus;
   source?: KycStatusSource;
   actor?: string | null;
+  reviewerRole?: string | null;
   reason?: string | null;
   providerReference?: string | null;
+  evidenceRefs?: KycEvidenceReference[];
+  idempotencyKey?: string | null;
   expiresAt?: number | null;
+}
+
+interface RecordKycDecisionBody {
+  status: KycStatus;
+  reason: string;
+  reviewerRole?: string;
+  providerReference?: string | null;
+  evidenceRefs: KycEvidenceReference[];
+  idempotencyKey?: string;
+  expiresAt?: number | null;
+  source?: KycStatusSource;
 }
 
 interface KycProfileResponse extends UserProfileResponse {
@@ -142,6 +157,19 @@ export class AuthController {
     return { ...base, kyc, audit };
   }
 
+  private hasKycReviewerAuthority(user: AuthenticatedRequest['user']): boolean {
+    const adminKey = process.env.STELLAR_PUBLIC_KEY;
+    if (adminKey && user?.walletAddress === adminKey) {
+      return true;
+    }
+    if (user?.permissions?.includes(Permission.APPROVE_INVESTOR)) {
+      return true;
+    }
+    return (user?.roles ?? []).some((role) =>
+      (RolePermissions[role as Role] ?? []).includes(Permission.APPROVE_INVESTOR),
+    );
+  }
+
   @Get('kyc/:address')
   @UseGuards(JwtAuthGuard)
   async getKyc(@Param('address') address: string): Promise<{ record: KycRecord; audit: KycAuditEntry[] }> {
@@ -149,6 +177,81 @@ export class AuthController {
     if (!record) throw new NotFoundException('No KYC record found for this address');
     const audit = await this.kycService.listAudit(address, 100);
     return { record, audit };
+  }
+
+  @Get('kyc/:address/history')
+  @UseGuards(JwtAuthGuard)
+  async getKycHistory(
+    @Param('address') address: string,
+    @Req() req: AuthenticatedRequest,
+    @Query('status') status?: KycStatus,
+    @Query('reviewer') reviewer?: string,
+    @Query('limit') limit?: string,
+  ): Promise<KycDecisionHistoryResponse> {
+    if (req.user?.walletAddress !== address && !this.hasKycReviewerAuthority(req.user)) {
+      throw new ForbiddenException('You are not authorized to view KYC decision history for this wallet');
+    }
+    return this.kycService.getDecisionHistory(address, {
+      status,
+      reviewer,
+      limit: limit ? Number(limit) : undefined,
+    });
+  }
+
+  @Get('kyc/:address/provenance')
+  @UseGuards(JwtAuthGuard)
+  async verifyKycProvenance(
+    @Param('address') address: string,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<KycProvenanceVerificationResult> {
+    if (req.user?.walletAddress !== address && !this.hasKycReviewerAuthority(req.user)) {
+      throw new ForbiddenException('You are not authorized to verify KYC provenance for this wallet');
+    }
+    return this.kycService.verifyDecisionProvenance(address);
+  }
+
+  @Post('kyc/:address/decisions')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async recordKycDecision(
+    @Param('address') address: string,
+    @Body() body: RecordKycDecisionBody,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<{ record: KycRecord; entry: KycAuditEntry; isNew: boolean }> {
+    const authorized = this.hasKycReviewerAuthority(req.user);
+    if (!authorized) {
+      throw new ForbiddenException('Reviewer lacks approve_investor permission to record KYC decisions');
+    }
+    const result = await this.kycService.recordDecision({
+      address,
+      toStatus: body.status,
+      reviewerAddress: req.user.walletAddress,
+      reviewerRole: body.reviewerRole,
+      reason: body.reason,
+      evidenceRefs: body.evidenceRefs,
+      providerReference: body.providerReference ?? null,
+      expiresAt: body.expiresAt ?? null,
+      idempotencyKey: body.idempotencyKey,
+      source: body.source ?? 'admin',
+      hasReviewerPermission: authorized,
+    });
+    if (
+      (body.status === KycStatus.REJECTED || body.status === KycStatus.EXPIRED) &&
+      typeof this.sessions.invalidateOnSecurityEvent === 'function'
+    ) {
+      const entryId = result?.entry?.id ?? `${address.toLowerCase()}:${body.status}`;
+      await this.sessions.invalidateOnSecurityEvent(
+        {
+          eventId: `kyc-revoked:${entryId}`,
+          eventType: 'KYC_REVOKED',
+          targetAddress: address,
+          scope: 'all_sessions',
+          reason: body.reason ?? `KYC status transitioned to ${body.status}`,
+        },
+        SYSTEM_SECURITY_ACTOR,
+      );
+    }
+    return result;
   }
 
   @Post('kyc/:address')
@@ -162,8 +265,11 @@ export class AuthController {
     const result = await this.kycService.transitionStatus(address, body.status, {
       source: body.source ?? 'admin',
       actor,
+      reviewerRole: body.reviewerRole ?? null,
       reason: body.reason ?? null,
       providerReference: body.providerReference ?? null,
+      evidenceRefs: body.evidenceRefs,
+      idempotencyKey: body.idempotencyKey ?? null,
       expiresAt: body.expiresAt ?? null,
     });
 

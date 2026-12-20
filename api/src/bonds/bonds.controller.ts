@@ -72,8 +72,8 @@ export class BondsController {
   @RequireIntent('create_bond')
   @RiskScored({ operation: 'bond.issue', amountFields: ['faceValue'] })
   @HttpCode(HttpStatus.CREATED)
-  async create(@Body() dto: CreateBondDto): Promise<BondResponse> {
-    return this.bondsService.create(dto);
+  async create(@Body() dto: CreateBondDto, @Req() req?: any): Promise<BondResponse> {
+    return this.bondsService.create(dto, req?.user?.walletAddress);
   }
 
   @Get()
