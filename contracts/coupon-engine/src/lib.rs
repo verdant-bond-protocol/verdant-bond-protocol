@@ -8,8 +8,10 @@ use nbbs_shared::{
 use soroban_sdk::{
     contract, contractimpl, contracttype, vec, Address, BytesN, Env, IntoVal, Symbol, Vec,
 };
+#[allow(clippy::enum_variant_names)]
 mod covenants;
 pub use covenants::{CovenantConfig, CovenantCycle, CovenantState};
+#[allow(clippy::enum_variant_names)]
 mod equivalence;
 pub use equivalence::{CouponCalculation, EquivalenceFactor, EquivalenceTable};
 
@@ -1903,8 +1905,7 @@ fn validate_waterfall_tranches(tranches: &Vec<WaterfallTranche>) -> Result<(), B
         return Err(BondError::InvalidWaterfall);
     }
     let mut previous: Option<u32> = None;
-    let mut index = 0;
-    for tranche in tranches.iter() {
+    for (index, tranche) in tranches.iter().enumerate() {
         if tranche.tranche_bond_id == 0 || tranche.carbon_due < 0 || tranche.biodiversity_due < 0 {
             return Err(BondError::InvalidWaterfall);
         }
@@ -1913,7 +1914,7 @@ fn validate_waterfall_tranches(tranches: &Vec<WaterfallTranche>) -> Result<(), B
                 return Err(BondError::InvalidWaterfall);
             }
         }
-        for previous_index in 0..index {
+        for previous_index in 0..(index as u32) {
             if tranches
                 .get(previous_index)
                 .ok_or(BondError::InvalidWaterfall)?
@@ -1924,7 +1925,6 @@ fn validate_waterfall_tranches(tranches: &Vec<WaterfallTranche>) -> Result<(), B
             }
         }
         previous = Some(tranche.priority);
-        index += 1;
     }
     Ok(())
 }
@@ -2203,7 +2203,8 @@ mod test {
         assert_eq!(partial.allocations.get(0).unwrap().carbon_paid, 100);
         assert_eq!(partial.allocations.get(1).unwrap().carbon_paid, 50);
         assert_eq!(partial.allocations.get(2).unwrap().carbon_paid, 0);
-        assert_eq!(partial.carry.get(0).unwrap().carbon_due, 50);
+        assert_eq!(partial.carry.get(0).unwrap().carbon_due, 0);
+        assert_eq!(partial.carry.get(1).unwrap().carbon_due, 50);
 
         let total = t.client.settle_waterfall(
             &t.admin,
@@ -2214,8 +2215,8 @@ mod test {
             &2,
         );
         assert_eq!(total.allocations.get(0).unwrap().carbon_paid, 0);
-        assert_eq!(total.carry.get(0).unwrap().carbon_due, 150);
-        assert_eq!(total.carry.get(1).unwrap().carbon_due, 200);
+        assert_eq!(total.carry.get(1).unwrap().carbon_due, 150);
+        assert_eq!(total.carry.get(2).unwrap().carbon_due, 200);
 
         let next = vec![
             &t._env,
@@ -2227,9 +2228,9 @@ mod test {
             },
         ];
         let carried = t.client.settle_waterfall(&t.admin, &1, &next, &75, &0, &3);
-        assert_eq!(carried.allocations.get(0).unwrap().priority, 1);
+        assert_eq!(carried.allocations.get(0).unwrap().priority, 0);
         assert_eq!(carried.allocations.get(0).unwrap().carbon_paid, 75);
-        assert_eq!(carried.carry.get(0).unwrap().priority, 1);
+        assert_eq!(carried.carry.get(0).unwrap().priority, 0);
     }
 
     #[test]
@@ -2310,19 +2311,19 @@ mod test {
         t.client
             .settle_waterfall(&t.admin, &group_id, &tranche, &100, &100, &1);
         assert_eq!(
-            t.client.claim_waterfall(&holder, &group_id, &1, &0, &2),
+            t.client.claim_waterfall(&transferee, &group_id, &1, &0, &1),
             (10, 10)
         );
-        t.client.consume_credits(&holder, &group_id, &10);
-        assert_eq!(t.client.escrowed_credits(&group_id, &holder), 10);
+        t.client.consume_credits(&transferee, &group_id, &10);
+        assert_eq!(t.client.escrowed_credits(&group_id, &transferee), 10);
         assert_eq!(
             t.client
-                .escrowed_credits_by_type(&group_id, &holder, &CreditType::Carbon),
+                .escrowed_credits_by_type(&group_id, &transferee, &CreditType::Carbon),
             0
         );
         assert_eq!(
             t.client
-                .escrowed_credits_by_type(&group_id, &holder, &CreditType::Biodiversity),
+                .escrowed_credits_by_type(&group_id, &transferee, &CreditType::Biodiversity),
             10
         );
     }

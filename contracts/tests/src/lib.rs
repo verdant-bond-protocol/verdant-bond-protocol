@@ -93,13 +93,23 @@ mod integration {
     /// report; see "Multi-Source Verification Threshold" in
     /// docs/oracle-design.md.
     fn verify_with_quorum(
-        _env: &Env,
+        env: &Env,
         oc_client: &OracleConsumerClient,
         admin: &Address,
         report_id: u64,
-        admin_nonce: u64,
+        _admin_nonce: u64,
     ) {
-        oc_client.verify_report(admin, &report_id, &admin_nonce);
+        let n1 = oc_client.get_nonce(admin);
+        oc_client.verify_report(admin, &report_id, &n1);
+        let second_verifier = Address::generate(env);
+        let n2 = oc_client.get_nonce(admin);
+        oc_client.register_provider(admin, &second_verifier, &Symbol::new(env, "satellite"), &n2);
+        oc_client.add_stake(
+            &second_verifier,
+            &nbbs_oracle_consumer::DEFAULT_MIN_VERIFIER_STAKE,
+            &0,
+        );
+        oc_client.verify_report(&second_verifier, &report_id, &1);
     }
 
     mod full_lifecycle {
@@ -1429,7 +1439,7 @@ mod integration {
             contracts.bi_client.set_admin(&admin, &gov_addr, &0);
             contracts.oc_client.set_admin(&admin, &gov_addr, &0);
             contracts.ce_client.set_admin(&admin, &gov_addr, &0);
-            contracts.dr_client.set_admin(&admin, &gov_addr);
+            contracts.dr_client.set_admin(&admin, &gov_addr, &0);
             contracts.cr_client.set_admin(&admin, &gov_addr, &0);
 
             let targets = [
@@ -1445,28 +1455,31 @@ mod integration {
             for (i, target) in targets.iter().enumerate() {
                 let i = i as u64;
                 gov.add_to_allow_list(&allower, target, &method, &(2 * i));
-                let proposal_id = gov.propose(
+                let args = soroban_sdk::vec![&env, new_admin.clone().into_val(&env)];
+                let proposal_id = gov.propose_with_track(
                     &proposer,
                     target,
                     &method,
-                    &soroban_sdk::vec![&env, new_admin.clone().into_val(&env)],
+                    &args,
                     &Symbol::new(&env, "rotate"),
-                    &(2 * i),
+                    &nbbs_governance::GovernanceTrack::Critical,
+                    &(3 * i),
                 );
                 gov.vote_approve(&voter, &proposal_id, &i);
-                // One vote short of the threshold: nothing may execute yet.
+                gov.vote_approve(&proposer, &proposal_id, &(3 * i + 1));
+                // One vote short of the Critical threshold (3): nothing may execute yet.
                 assert!(gov
-                    .try_execute(&proposer, &proposal_id, &(2 * i + 1))
+                    .try_execute(&proposer, &proposal_id, &(3 * i + 2))
                     .is_err());
                 gov.vote_approve(&allower, &proposal_id, &(2 * i + 1));
                 // Queued, but the timelock has not elapsed.
                 assert!(gov
-                    .try_execute(&proposer, &proposal_id, &(2 * i + 1))
+                    .try_execute(&proposer, &proposal_id, &(3 * i + 2))
                     .is_err());
 
-                now += DEFAULT_TIMELOCK_SECONDS;
+                now += DEFAULT_TIMELOCK_SECONDS.max(7 * 86_400);
                 env.ledger().set_timestamp(now);
-                gov.execute(&proposer, &proposal_id, &(2 * i + 1));
+                gov.execute(&proposer, &proposal_id, &(3 * i + 2));
             }
 
             assert_eq!(contracts.pr_client.get_admin(), new_admin);
@@ -1677,13 +1690,6 @@ mod integration {
                 for (holder, &amount) in holders.iter().zip(balances.iter()) {
                     let expected = total_credits * amount / total_subscribed;
                     let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
-                    let cpt = if total_credits > 0 {
-                        total_credits * nbbs_coupon_engine::FIXED_POINT / total_subscribed
-                    } else {
-                        0
-                    };
-                    let expected = cpt * amount / nbbs_coupon_engine::FIXED_POINT;
-                    let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
                     prop_assert_eq!(accrued, expected);
                     distributed += expected;
                 }
@@ -1858,8 +1864,8 @@ mod integration {
             assert_eq!(charlie_accrued, (total_issued * 6_000) / 9_000);
 
             // Bob claims partial (10 * u)
-            let credit_hash_1 = make_ipfs_hash(&env, 42);
-            let retire_id_1 = contracts.cr_client.retire_credits(
+            let _credit_hash_1 = make_ipfs_hash(&env, 42);
+            let _retire_id_1 = contracts.cr_client.retire_credits(
                 &bob,
                 &bond_id,
                 &(10 * u),
@@ -1873,7 +1879,7 @@ mod integration {
             let bob_remaining = bob_accrued - (10 * u);
 
             // Duplicate claim attempt / claiming more than remaining
-            let credit_hash_2 = make_ipfs_hash(&env, 43);
+            let _credit_hash_2 = make_ipfs_hash(&env, 43);
             let res = contracts.cr_client.try_retire_credits(
                 &bob,
                 &bond_id,
@@ -1892,7 +1898,7 @@ mod integration {
             assert_eq!(contracts.ce_client.get_undistributed_total(&bond_id), 0);
 
             // Post-sweep claim succeeds for remaining balances
-            let retire_id_2 = contracts.cr_client.retire_credits(
+            let _retire_id_2 = contracts.cr_client.retire_credits(
                 &bob,
                 &bond_id,
                 &bob_remaining,

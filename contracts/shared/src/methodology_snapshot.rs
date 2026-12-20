@@ -45,7 +45,7 @@ impl MethodologySnapshots {
     /// The snapshot is immutable once recorded — it cannot be updated or removed.
     pub fn record(&mut self, _env: &Env, snapshot: MethodologySnapshot) -> u32 {
         self.snapshots.push_back(snapshot);
-        (self.snapshots.len() - 1) as u32
+        self.snapshots.len() - 1
     }
 
     /// Get the snapshot for a bond. Returns `None` if no snapshot exists.

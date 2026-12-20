@@ -3040,12 +3040,12 @@ mod test {
             &1,
         );
 
-        let preview = client.preview_slash(&provider, &report_id);
+        let preview = client.preview_slash(&report_id, &0);
         assert_eq!(preview.report_id, report_id);
         assert_eq!(preview.current_stake, 50000);
         assert_eq!(preview.penalty, 5000); // 10% of 50000
         assert_eq!(preview.remaining_stake, 45000);
-        assert_eq!(preview.active_after, true);
+        assert!(preview.active_after);
     }
 
     #[test]
@@ -3083,7 +3083,7 @@ mod test {
         assert_eq!(preview.current_stake, 45000);
         assert_eq!(preview.penalty, 4500); // 10% of 45000
         assert_eq!(preview.remaining_stake, 40500);
-        assert_eq!(preview.active_after, true);
+        assert!(preview.active_after);
     }
 
     #[test]
@@ -3138,7 +3138,7 @@ mod test {
         client.register_provider(&admin, &provider, &Symbol::new(&env, "verra_vcs"), &0);
 
         // Try preview with non-existent report ID
-        let result = client.try_preview_slash(&provider, &999);
+        let result = client.try_preview_slash(&999, &0);
         assert_eq!(result, Err(Ok(OracleError::ReportNotFound)));
     }
 
@@ -3311,8 +3311,8 @@ mod test {
             Err(Ok(OracleError::Unauthorized))
         );
 
-        // Recovery: provider rotates to a fresh signer (nonce 2).
-        client.rotate_provider_signer(&provider, &provider, &recovery_signer, &2);
+        // Recovery: provider rotates to a fresh signer (failed call above reverted nonce 1).
+        client.rotate_provider_signer(&provider, &provider, &recovery_signer, &1);
         assert_eq!(client.get_active_signer(&provider), recovery_signer);
         assert!(!client.is_signer_revoked(&recovery_signer));
     }

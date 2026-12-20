@@ -7,6 +7,7 @@ use soroban_sdk::{
 
 pub const MAX_SUPPLY: i128 = 1_000_000_000_000_000_000;
 mod redemption_queue;
+#[allow(clippy::enum_variant_names)]
 mod subscription_auction;
 pub use redemption_queue::{RedemptionBudget, RedemptionRequest};
 pub use subscription_auction::{AuctionConfig, AuctionOrder, AuctionState};
@@ -1293,17 +1294,10 @@ fn settle_redemption(
     env.storage()
         .instance()
         .set(&DataKey::BondState(bond_id), &state);
-    let version = advance_balance_version(&env, bond_id)?;
-    append_holder_checkpoint(
-        &env,
-        bond_id,
-        &holder,
-        version,
-        current_balance,
-        new_balance,
-    )?;
+    let version = advance_balance_version(env, bond_id)?;
+    append_holder_checkpoint(env, bond_id, &holder, version, current_balance, new_balance)?;
     append_supply_checkpoint(
-        &env,
+        env,
         bond_id,
         version,
         previous_total,
@@ -1311,7 +1305,7 @@ fn settle_redemption(
     )?;
 
     env.events().publish(
-        (Symbol::new(&env, "redeemed"),),
+        (Symbol::new(env, "redeemed"),),
         (bond_id, holder, amount, payout),
     );
 

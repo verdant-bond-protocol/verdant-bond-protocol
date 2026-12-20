@@ -1,5 +1,5 @@
 #![no_std]
-#![allow(deprecated)]
+#![allow(deprecated, clippy::too_many_arguments)]
 use nbbs_shared::DEXError;
 use soroban_sdk::{
     contract, contractimpl, contracttype, vec, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol,
@@ -613,9 +613,23 @@ impl DEXRouter {
             .set(&DataKey::CouponEngineAddress, &coupon_engine_address);
     }
 
-    pub fn set_admin(env: Env, current_admin: Address, new_admin: Address) -> Result<(), DEXError> {
+    pub fn set_admin(
+        env: Env,
+        current_admin: Address,
+        new_admin: Address,
+        nonce: u64,
+    ) -> Result<(), DEXError> {
         current_admin.require_auth();
         require_admin(&env, &current_admin)?;
+        let expected_nonce = get_nonce(&env, &current_admin);
+        if nonce != expected_nonce {
+            return Err(DEXError::InvalidNonce);
+        }
+        set_nonce(
+            &env,
+            &current_admin,
+            expected_nonce.checked_add(1).ok_or(DEXError::Overflow)?,
+        );
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.events().publish(
             (Symbol::new(&env, "admin_changed"),),
@@ -1837,21 +1851,21 @@ mod test {
 
         env.ledger().set_timestamp(61);
         assert_eq!(
-            client.try_execute_purchase(&buyer, &order_id, &100, &1, &0),
+            client.try_execute_purchase(&buyer, &order_id, &100, &1, &1),
             Err(Ok(DEXError::OracleStale))
         );
 
         // The stale-feed failure happens before settlement effects. The
         // buyer can retry the same order and nonce after a fresh admin update.
-        assert_eq!(client.get_nonce(&buyer), 0);
+        assert_eq!(client.get_nonce(&buyer), 1);
         assert_eq!(client.get_quote_balance(&buyer, &quote_asset), 1_000);
         assert_eq!(client.get_quote_balance(&seller, &quote_asset), 0);
         assert_eq!(client.get_order(&order_id).amount, 10);
         assert_eq!(client.get_seller_bond_escrow(&seller, &bond_id), 10);
 
         client.update_oracle_reference(&admin, &bond_id, &quote_asset, &100, &61, &10, &2);
-        client.execute_purchase(&buyer, &order_id, &100, &1, &0);
-        assert_eq!(client.get_nonce(&buyer), 1);
+        client.execute_purchase(&buyer, &order_id, &100, &1, &1);
+        assert_eq!(client.get_nonce(&buyer), 2);
         assert_eq!(client.get_quote_balance(&buyer, &quote_asset), 900);
         assert_eq!(client.get_quote_balance(&seller, &quote_asset), 100);
         assert_eq!(client.get_order(&order_id).amount, 9);

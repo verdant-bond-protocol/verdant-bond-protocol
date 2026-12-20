@@ -547,10 +547,11 @@ impl Governance {
         let is_emergency = is_emergency_method(&env, &method);
         let min_track = get_method_min_track(&env, &target, &method);
 
-        if track == GovernanceTrack::Emergency {
-            if !is_emergency && min_track != GovernanceTrack::Emergency {
-                return Err(GovernanceError::InvalidTrack);
-            }
+        if track == GovernanceTrack::Emergency
+            && !is_emergency
+            && min_track != GovernanceTrack::Emergency
+        {
+            return Err(GovernanceError::InvalidTrack);
         }
 
         // 2. Minimum risk track validation: Critical operations cannot be proposed on Routine or Emergency track

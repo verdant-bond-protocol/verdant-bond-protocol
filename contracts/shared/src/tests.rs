@@ -12,6 +12,9 @@ use crate::{
     settlement_reconciliation::SettlementReconciler,
 };
 
+#[soroban_sdk::contract]
+struct DummyAuthContract;
+
 fn setup_env() -> Env {
     Env::default()
 }
@@ -22,14 +25,15 @@ fn setup_env() -> Env {
 fn test_pause_and_resume_distribution() {
     let env = setup_env();
     env.mock_all_auths();
+    let cid = env.register(DummyAuthContract, ());
     let admin = Address::generate(&env);
 
-    let paused = pause_distribution(&env, &admin, 1, "maintenance");
+    let paused = env.as_contract(&cid, || pause_distribution(&env, &admin, 1, "maintenance"));
     assert!(is_distribution_paused(&paused));
     assert_eq!(paused.paused_by, Some(admin.clone()));
     assert!(paused.paused_at.is_some());
 
-    let resumed = resume_distribution(&env, &admin);
+    let resumed = env.as_contract(&cid, || resume_distribution(&env, &admin));
     assert!(!is_distribution_paused(&resumed));
     assert_eq!(resumed.paused_by, Some(admin.clone()));
 }
@@ -38,10 +42,11 @@ fn test_pause_and_resume_distribution() {
 fn test_pause_is_idempotent() {
     let env = setup_env();
     env.mock_all_auths();
+    let cid = env.register(DummyAuthContract, ());
     let admin = Address::generate(&env);
 
-    let p1 = pause_distribution(&env, &admin, 1, "first");
-    let p2 = pause_distribution(&env, &admin, 1, "second");
+    let p1 = env.as_contract(&cid, || pause_distribution(&env, &admin, 1, "first"));
+    let p2 = env.as_contract(&cid, || pause_distribution(&env, &admin, 1, "second"));
     assert!(is_distribution_paused(&p1));
     assert!(is_distribution_paused(&p2));
 }
@@ -50,10 +55,11 @@ fn test_pause_is_idempotent() {
 fn test_resume_is_idempotent() {
     let env = setup_env();
     env.mock_all_auths();
+    let cid = env.register(DummyAuthContract, ());
     let admin = Address::generate(&env);
 
-    let r1 = resume_distribution(&env, &admin);
-    let r2 = resume_distribution(&env, &admin);
+    let r1 = env.as_contract(&cid, || resume_distribution(&env, &admin));
+    let r2 = env.as_contract(&cid, || resume_distribution(&env, &admin));
     assert!(!is_distribution_paused(&r1));
     assert!(!is_distribution_paused(&r2));
 }
@@ -503,35 +509,46 @@ fn test_failure_path_negative_values_and_invalid_thresholds() {
 fn test_authorization_path_admin_acknowledgment_and_resolution() {
     let env = setup_env();
     env.mock_all_auths();
+    let cid = env.register(DummyAuthContract, ());
     let admin = Address::generate(&env);
 
     let mut manager = LiabilityReserveAlertManager::new(&env, 9000, 8000).unwrap();
 
-    let alert = manager
-        .evaluate_funding(&env, 105, 5_000_000, 3_000_000, "Deficit needing ack")
+    let alert = env
+        .as_contract(&cid, || {
+            manager.evaluate_funding(&env, 105, 5_000_000, 3_000_000, "Deficit needing ack")
+        })
         .unwrap()
         .unwrap();
     assert_eq!(alert.status, AlertStatus::Active);
 
     // Admin acknowledges alert
-    let acked = manager
-        .acknowledge_alert(&env, &admin, alert.alert_id)
+    let acked = env
+        .as_contract(&cid, || {
+            manager.acknowledge_alert(&env, &admin, alert.alert_id)
+        })
         .unwrap();
     assert_eq!(acked.status, AlertStatus::Acknowledged);
     assert_eq!(acked.acknowledged_by, Some(admin.clone()));
     assert!(acked.acknowledged_at.is_some());
 
     // Duplicate acknowledgment fails
-    let dup_ack = manager.acknowledge_alert(&env, &admin, alert.alert_id);
+    let dup_ack = env.as_contract(&cid, || {
+        manager.acknowledge_alert(&env, &admin, alert.alert_id)
+    });
     assert_eq!(dup_ack.err(), Some(AlertError::AlreadyAcknowledged));
 
     // Resolution with insufficient replenishment fails
-    let bad_res = manager.resolve_alert(&env, &admin, alert.alert_id, 1_000_000);
+    let bad_res = env.as_contract(&cid, || {
+        manager.resolve_alert(&env, &admin, alert.alert_id, 1_000_000)
+    });
     assert_eq!(bad_res.err(), Some(AlertError::InsufficientReplenishment));
 
     // Resolution with full shortfall replenishment succeeds
-    let resolved = manager
-        .resolve_alert(&env, &admin, alert.alert_id, 2_000_000)
+    let resolved = env
+        .as_contract(&cid, || {
+            manager.resolve_alert(&env, &admin, alert.alert_id, 2_000_000)
+        })
         .unwrap();
     assert_eq!(resolved.status, AlertStatus::Resolved);
     assert_eq!(resolved.shortfall, 0);

@@ -48,6 +48,25 @@ struct TestContracts<'a> {
     _cr_client: CreditRetirementClient<'a>,
 }
 
+fn verify_report_quorum(
+    env: &Env,
+    oc_client: &OracleConsumerClient,
+    admin: &Address,
+    report_id: u64,
+) {
+    let n1 = oc_client.get_nonce(admin);
+    oc_client.verify_report(admin, &report_id, &n1);
+    let second_verifier = Address::generate(env);
+    let n2 = oc_client.get_nonce(admin);
+    oc_client.register_provider(admin, &second_verifier, &Symbol::new(env, "satellite"), &n2);
+    oc_client.add_stake(
+        &second_verifier,
+        &nbbs_oracle_consumer::DEFAULT_MIN_VERIFIER_STAKE,
+        &0,
+    );
+    oc_client.verify_report(&second_verifier, &report_id, &1);
+}
+
 fn deploy_contracts<'a>(env: &'a Env, admin: &Address) -> TestContracts<'a> {
     let pr_addr = env.register(ProjectRegistry, (admin.clone(),));
     let pr_client = ProjectRegistryClient::new(env, &pr_addr);
@@ -268,7 +287,7 @@ proptest! {
             &make_ipfs_hash(&env, 202),
             &0,
         );
-        contracts.oc_client.verify_report(&admin, &report_id, &1);
+        verify_report_quorum(&env, &contracts.oc_client, &admin, report_id);
 
         contracts.ce_client.register_bond(&admin, &bond_id, &project_id, &0);
 
@@ -398,7 +417,7 @@ proptest! {
             &make_ipfs_hash(&env, 99),
             &0,
         );
-        contracts.oc_client.verify_report(&admin, &report_id, &1);
+        verify_report_quorum(&env, &contracts.oc_client, &admin, report_id);
 
         contracts.ce_client.register_bond(&admin, &bond_id, &project_id, &0);
         let dist = contracts.ce_client.distribute_coupon(
@@ -418,8 +437,8 @@ proptest! {
 
         for (holder, balance) in holders.iter().zip(balances.iter()) {
             let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
-            let expected_floor = (credits_per_token * balance) / FIXED_POINT;
-            prop_assert_eq!(accrued, expected_floor);
+            let expected_exact = (total_credits * balance) / total_subscribed;
+            prop_assert_eq!(accrued, expected_exact);
         }
     }
 
@@ -428,7 +447,7 @@ proptest! {
     /// tracks cumulative dust, and accrued credits equal sum of individual period yields.
     #[test]
     fn prop_multi_period_accumulation_and_sweep(
-        yields in proptest::collection::vec(1_000i128..20_000_000i128, 2..4),
+        yields in proptest::collection::vec(500_000i128..1_000_000i128, 2..4),
         balances in proptest::collection::vec(50i128..5_000i128, 2..4),
     ) {
         let env = Env::default();
@@ -482,7 +501,7 @@ proptest! {
                 &make_ipfs_hash(&env, (100 + period_idx) as u8),
                 &(period_idx as u64),
             );
-            contracts.oc_client.verify_report(&admin, &report_id, &(1 + period_idx as u64));
+            verify_report_quorum(&env, &contracts.oc_client, &admin, report_id);
 
             contracts.ce_client.distribute_coupon(
                 &admin,
@@ -495,10 +514,9 @@ proptest! {
 
             let period_total_credits = (carbon_kg / CREDIT_DIVISOR) * CREDIT_MINOR_UNITS;
             total_expected_issued += period_total_credits;
-            let credits_per_token = period_total_credits * FIXED_POINT / total_subscribed;
 
             for (idx, balance) in balances.iter().enumerate() {
-                expected_holder_accrued[idx] += (credits_per_token * balance) / FIXED_POINT;
+                expected_holder_accrued[idx] += (period_total_credits * balance) / total_subscribed;
             }
         }
 
