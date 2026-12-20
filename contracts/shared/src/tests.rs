@@ -9,7 +9,7 @@ use crate::{
         AlertError, AlertSeverity, AlertStatus, LiabilityReserveAlertManager,
     },
     methodology_snapshot::{MethodologySnapshot, MethodologySnapshots},
-    settlement_reconciliation::{PayoutStatus, SettlementReconciler},
+    settlement_reconciliation::SettlementReconciler,
 };
 
 fn setup_env() -> Env {
@@ -191,7 +191,7 @@ fn test_migrate_investor_governance_authorized() {
     let env = setup_env();
     let mut registry = JurisdictionRegistry::new(&env);
     let investor = Address::generate(&env);
-    let governance = Address::generate(&env);
+    let _governance = Address::generate(&env);
 
     registry.add_rule(
         &env,
@@ -335,7 +335,10 @@ fn test_snapshot_is_immutable() {
     // First snapshot is still accessible and unchanged
     assert_eq!(snapshots.snapshots.get(0).unwrap().total_credits, 1_000_000);
     assert_eq!(original.total_credits, 1_000_000);
-    assert_eq!(entries[0].methodology_id, original.methodology_id);
+    assert_eq!(
+        snapshots.snapshots.get(0).unwrap().methodology_id,
+        original.methodology_id
+    );
 }
 
 #[test]

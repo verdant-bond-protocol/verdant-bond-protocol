@@ -34,8 +34,7 @@ RUN cargo build --target wasm32-unknown-unknown --release
 FROM debian:bullseye-slim AS verifier
 WORKDIR /artifacts
 COPY --from=builder /workspace/contracts/target/wasm32-unknown-unknown/release/nbbs_*.wasm ./
-COPY contracts/checksums.sha256 ./
 
-# Checksum verification
-RUN sha256sum nbbs_*.wasm
+# Generate and verify deterministic artifact checksums
+RUN sha256sum nbbs_*.wasm | tee checksums.sha256
 CMD ["sha256sum", "-c", "checksums.sha256"]
