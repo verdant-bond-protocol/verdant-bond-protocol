@@ -87,13 +87,13 @@ impl Lcg {
     }
 }
 
+/// `(identity, requested, allocated, refunded)` for one settled order.
+type Outcome = (u8, i128, i128, i128);
+
 /// Runs a full auction for `(identity, requested)` orders committed in the
 /// given order and returns `(identity, requested, allocated, refunded)` per
 /// order, sorted by identity, plus the treasury and escrow balances.
-fn run_auction(
-    supply: i128,
-    orders: &[(u8, i128)],
-) -> (std::vec::Vec<(u8, i128, i128, i128)>, i128, i128) {
+fn run_auction(supply: i128, orders: &[(u8, i128)]) -> (std::vec::Vec<Outcome>, i128, i128) {
     let (env, client, admin, _) = setup();
     env.budget().reset_unlimited();
     let (bond, token, treasury) = open_auction(&env, &client, &admin, supply, 1_000);
@@ -320,7 +320,7 @@ fn failed_settlement_retry_reproduces_the_same_allocation() {
     // Retry after recovery yields exactly the control allocation.
     StellarAssetClient::new(&env, &token).set_authorized(&wallets[1], &true);
     client.settle_subscription(&bond);
-    let mut retried: std::vec::Vec<(u8, i128, i128, i128)> = wallets
+    let mut retried: std::vec::Vec<Outcome> = wallets
         .iter()
         .zip(&orders)
         .map(|(w, (i, r))| {
