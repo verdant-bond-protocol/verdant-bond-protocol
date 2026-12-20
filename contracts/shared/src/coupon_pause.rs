@@ -4,7 +4,7 @@
 //! reason, actor, and timestamp. Pause blocks distribution; resume clears
 //! it. Both operations require admin authorization and are idempotent.
 
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, String};
 
 #[derive(Clone, Debug, PartialEq)]
 #[contracttype]
