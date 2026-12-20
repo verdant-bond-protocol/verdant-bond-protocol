@@ -1401,7 +1401,7 @@ impl OracleConsumer {
             .instance()
             .set(&DataKey::Provider(provider.clone()), &p);
 
-                env.events()
+        env.events()
             .publish((Symbol::new(&env, "stake_withdrawn"),), (provider, amount));
 
         Ok(())
@@ -1554,7 +1554,12 @@ pub fn preview_slash(
     })
 }
 
-fn try_preview_slash(env: &Env, provider: &Address, report_id: u64) -> Result<SlashPreview, OracleError> {
+#[allow(dead_code)]
+fn try_preview_slash(
+    env: &Env,
+    provider: &Address,
+    report_id: u64,
+) -> Result<SlashPreview, OracleError> {
     let preview = preview_slash(env, provider, report_id)?;
     Ok(preview)
 }
@@ -2995,8 +3000,11 @@ mod test {
         // Stake change/slash after verification
         client.slash_provider(&admin, &provider, &report_id, &3);
         let p_after = client.get_provider(&provider);
-        assert_eq!(p_after.stake, 50000 - (50000 * SLASH_PENALTY_PPM / 1_000_000));
-        
+        assert_eq!(
+            p_after.stake,
+            50000 - (50000 * SLASH_PENALTY_PPM / 1_000_000)
+        );
+
         let report_after_slash = client.get_report(&report_id);
         assert_eq!(
             report_after_slash.provider_stake_at_verification,
@@ -3273,12 +3281,7 @@ mod test {
         let contract_id = env.register(OracleConsumer, (admin.clone(),));
         let client = OracleConsumerClient::new(&env, &contract_id);
 
-        client.register_provider(
-            &admin,
-            &provider,
-            &Symbol::new(&env, "verra_vcs"),
-            &0,
-        );
+        client.register_provider(&admin, &provider, &Symbol::new(&env, "verra_vcs"), &0);
         assert_eq!(client.get_active_signer(&provider), provider);
 
         // Unauthorized caller cannot rotate signer.

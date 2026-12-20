@@ -311,6 +311,23 @@ export class TelemetryService {
     return cleaned;
   }
 
+  recordMetric(
+    name: string,
+    value: number,
+    labels?: Record<string, string | number | boolean>,
+  ): void {
+    this.stats.totalEmitted++;
+    if (labels) {
+      const normalized: Record<string, string> = {};
+      for (const [k, v] of Object.entries(labels)) {
+        normalized[k] = String(v);
+      }
+      this.logger.debug(`metric=${name} value=${value} labels=${JSON.stringify(normalized)}`);
+    } else {
+      this.logger.debug(`metric=${name} value=${value}`);
+    }
+  }
+
   getStats(): TelemetryStats {
     return { ...this.stats };
   }

@@ -51,7 +51,7 @@ describe('SideEffectCheckpointService deterministic rollback (#525)', () => {
 
   it('normal path: records checkpoint as applied and does not invoke rollback', async () => {
     const ledger: ExternalLedger = { transfers: [] };
-    let rollbackCount = 0;
+    const rollbackCount = 0;
 
     const cp = await service.run({
       key: 'bond:mint:tx-100',

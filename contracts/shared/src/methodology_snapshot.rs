@@ -43,16 +43,14 @@ impl MethodologySnapshots {
 
     /// Record a new snapshot at bond issuance. Returns the snapshot index.
     /// The snapshot is immutable once recorded — it cannot be updated or removed.
-    pub fn record(&mut self, env: &Env, snapshot: MethodologySnapshot) -> u32 {
+    pub fn record(&mut self, _env: &Env, snapshot: MethodologySnapshot) -> u32 {
         self.snapshots.push_back(snapshot);
         (self.snapshots.len() - 1) as u32
     }
 
     /// Get the snapshot for a bond. Returns `None` if no snapshot exists.
     pub fn get_by_bond(&self, bond_id: u64) -> Option<MethodologySnapshot> {
-        self.snapshots
-            .iter()
-            .find(|s| s.bond_id == bond_id)
+        self.snapshots.iter().find(|s| s.bond_id == bond_id)
     }
 
     /// Verify the integrity of a snapshot by recomputing its content hash.

@@ -6,7 +6,7 @@ import {
   DependencyHealthCheck,
   CircuitBreakerState,
   DEFAULT_FALLBACK_CONFIGS,
-} from './dependency-fallback-config.ts';
+} from './dependency-fallback-config';
 
 @Injectable()
 export class DependencyFallbackService {

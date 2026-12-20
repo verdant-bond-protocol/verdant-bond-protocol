@@ -131,14 +131,20 @@ fn realistic_and_boundary_bio_metrics() -> impl Strategy<Value = (i128, i128, i1
         // Varied combinations
         (0i128..10_000i128, 0i128..500i128, 0i128..50_000i128),
         // Large scale ecological reserves
-        (10_000i128..500_000i128, 500i128..10_000i128, 50_000i128..5_000_000i128),
+        (
+            10_000i128..500_000i128,
+            500i128..10_000i128,
+            50_000i128..5_000_000i128
+        ),
     ]
 }
 
 fn fuzz_scenario_strategy() -> impl Strategy<Value = FuzzCreditScenario> {
     prop_oneof![
-        realistic_and_boundary_carbon().prop_map(|carbon_kg| FuzzCreditScenario::CarbonOnly { carbon_kg }),
-        realistic_and_boundary_carbon().prop_map(|carbon_kg| FuzzCreditScenario::BlueCarbonOnly { carbon_kg }),
+        realistic_and_boundary_carbon()
+            .prop_map(|carbon_kg| FuzzCreditScenario::CarbonOnly { carbon_kg }),
+        realistic_and_boundary_carbon()
+            .prop_map(|carbon_kg| FuzzCreditScenario::BlueCarbonOnly { carbon_kg }),
         realistic_and_boundary_bio_metrics().prop_map(|(habitat_ha, species_count, unit_count)| {
             FuzzCreditScenario::BiodiversityOnly {
                 habitat_ha,
@@ -146,16 +152,18 @@ fn fuzz_scenario_strategy() -> impl Strategy<Value = FuzzCreditScenario> {
                 unit_count,
             }
         }),
-        (realistic_and_boundary_carbon(), realistic_and_boundary_bio_metrics()).prop_map(
-            |(carbon_kg, (habitat_ha, species_count, unit_count))| {
+        (
+            realistic_and_boundary_carbon(),
+            realistic_and_boundary_bio_metrics()
+        )
+            .prop_map(|(carbon_kg, (habitat_ha, species_count, unit_count))| {
                 FuzzCreditScenario::BasketComposite {
                     carbon_kg,
                     habitat_ha,
                     species_count,
                     unit_count,
                 }
-            }
-        ),
+            }),
     ]
 }
 
@@ -166,12 +174,14 @@ fn holder_balance_distribution_strategy() -> impl Strategy<Value = std::vec::Vec
         // Equal split among multiple holders
         (2usize..5usize, 1i128..100_000i128).prop_map(|(n, share)| std::vec![share; n]),
         // Skewed distributions (whale + dust holders)
-        (100_000i128..10_000_000i128, proptest::collection::vec(1i128..10i128, 1..4)).prop_map(
-            |(whale, mut dust)| {
+        (
+            100_000i128..10_000_000i128,
+            proptest::collection::vec(1i128..10i128, 1..4)
+        )
+            .prop_map(|(whale, mut dust)| {
                 dust.push(whale);
                 dust
-            }
-        ),
+            }),
         // Arbitrary random collections
         proptest::collection::vec(1i128..500_000i128, 1..5),
     ]

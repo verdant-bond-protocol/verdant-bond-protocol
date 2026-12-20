@@ -326,9 +326,9 @@ mod integration {
                 credit_type: CreditType::BlueCarbon,
                 maturity_date: 3_000_000,
                 total_supply: 10_000,
-            credit_vintage: 2024,
-            serial_number_start: 1,
-            serial_number_end: 10_000,
+                credit_vintage: 2024,
+                serial_number_start: 1,
+                serial_number_end: 10_000,
             };
             let bond_id = contracts.bi_client.issue_bond(&admin, &config, &0);
             assert_eq!(bond_id, 1);
@@ -1795,7 +1795,9 @@ mod integration {
 
             // Subscribe
             contracts.bi_client.subscribe(&bob, &bond_id, &3_000, &0);
-            contracts.bi_client.subscribe(&charlie, &bond_id, &6_000, &0); // 9_000 total subscribed out of 10_000
+            contracts
+                .bi_client
+                .subscribe(&charlie, &bond_id, &6_000, &0); // 9_000 total subscribed out of 10_000
 
             contracts.oc_client.register_provider(
                 &admin,
@@ -1842,11 +1844,11 @@ mod integration {
             let charlie_accrued = contracts.ce_client.accrued_credits(&bond_id, &charlie);
             let undistributed = contracts.ce_client.get_undistributed_total(&bond_id);
             let total_issued = bob_accrued + charlie_accrued + undistributed;
-            
+
             assert_eq!(dist_result.total_credits, bob_accrued + charlie_accrued);
             assert_eq!(bob_accrued, (total_issued * 3_000) / 9_000);
             assert_eq!(charlie_accrued, (total_issued * 6_000) / 9_000);
-            
+
             // Bob claims partial (10 * u)
             let credit_hash_1 = make_ipfs_hash(&env, 42);
             let retire_id_1 = contracts.cr_client.retire_credits(
@@ -1857,11 +1859,11 @@ mod integration {
                 &make_ipfs_hash(&env, 42),
                 &0,
             );
-            
+
             let bob_retired_1 = contracts.cr_client.get_total_retired(&bob);
             assert_eq!(bob_retired_1, 10 * u);
             let bob_remaining = bob_accrued - (10 * u);
-            
+
             // Duplicate claim attempt / claiming more than remaining
             let credit_hash_2 = make_ipfs_hash(&env, 43);
             let res = contracts.cr_client.try_retire_credits(
@@ -1873,12 +1875,14 @@ mod integration {
                 &1,
             );
             assert!(res.is_err());
-            
+
             // Admin sweeps
-            let swept = contracts.ce_client.sweep_undistributed(&admin, &bond_id, &2);
+            let swept = contracts
+                .ce_client
+                .sweep_undistributed(&admin, &bond_id, &2);
             assert_eq!(swept, undistributed);
             assert_eq!(contracts.ce_client.get_undistributed_total(&bond_id), 0);
-            
+
             // Post-sweep claim succeeds for remaining balances
             let retire_id_2 = contracts.cr_client.retire_credits(
                 &bob,
@@ -1889,15 +1893,19 @@ mod integration {
                 &1,
             );
             assert_eq!(contracts.cr_client.get_total_retired(&bob), bob_accrued);
-            
+
             // Final accounting check
             let bob_retired = contracts.cr_client.get_total_retired(&bob);
             assert_eq!(bob_retired, bob_accrued);
             let charlie_retired = contracts.cr_client.get_total_retired(&charlie); // 0
             let charlie_remaining = contracts.ce_client.accrued_credits(&bond_id, &charlie);
-            
+
             assert_eq!(
-                bob_retired + charlie_retired + charlie_remaining + swept + contracts.ce_client.get_undistributed_total(&bond_id),
+                bob_retired
+                    + charlie_retired
+                    + charlie_remaining
+                    + swept
+                    + contracts.ce_client.get_undistributed_total(&bond_id),
                 total_issued
             );
         }

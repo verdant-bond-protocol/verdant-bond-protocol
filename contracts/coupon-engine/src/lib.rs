@@ -590,8 +590,7 @@ impl CouponEngine {
         );
         require_no_migration_window(&env, bond_id)?;
 
-        let allocations =
-            Self::get_waterfall_settlement(env.clone(), bond_id, settlement_index);
+        let allocations = Self::get_waterfall_settlement(env.clone(), bond_id, settlement_index);
         let allocation = allocations
             .iter()
             .find(|allocation| allocation.priority == priority)
@@ -822,7 +821,8 @@ impl CouponEngine {
             .get(&DataKey::BondCreditType(bond_id))
             .ok_or(BondError::BondNotFound)?;
 
-        let conversion = equivalence::conversion(&env, bond_id, period_index, &report, credit_type)?;
+        let conversion =
+            equivalence::conversion(&env, bond_id, period_index, &report, credit_type)?;
         let carbon_total = conversion
             .normalized_carbon
             .checked_div(CREDIT_DIVISOR)
@@ -1125,7 +1125,6 @@ impl CouponEngine {
         })
     }
 
-    
     pub fn confirm_retirement(
         env: Env,
         caller: Address,
@@ -1174,7 +1173,7 @@ impl CouponEngine {
             return Err(BondError::Overflow);
         }
         env.storage().persistent().set(&key, &(current - amount));
-        
+
         Ok(())
     }
 
@@ -1193,7 +1192,11 @@ impl CouponEngine {
     ) -> i128 {
         env.storage()
             .persistent()
-            .get(&DataKey::EscrowedCreditsByType(bond_id, holder, credit_type))
+            .get(&DataKey::EscrowedCreditsByType(
+                bond_id,
+                holder,
+                credit_type,
+            ))
             .unwrap_or(0)
     }
 
@@ -2107,8 +2110,12 @@ fn appears_before(holders: &Vec<Address>, holder: &Address, end_exclusive: u32) 
 
 #[cfg(test)]
 mod test {
-    mod equivalence_test { include!("equivalence_test.rs"); }
-    mod covenant_test { include!("covenant_test.rs"); }
+    mod equivalence_test {
+        include!("equivalence_test.rs");
+    }
+    mod covenant_test {
+        include!("covenant_test.rs");
+    }
     use super::*;
     use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, vec, BytesN, Env, Symbol};
 
@@ -2181,8 +2188,7 @@ mod test {
         assert_eq!(full.allocations.get(2).unwrap().biodiversity_paid, 100);
         assert_eq!(full.biodiversity_remaining, 300);
         assert_eq!(
-            t.client
-                .waterfall_claimable_for_holder(&1, &0, &1, &2),
+            t.client.waterfall_claimable_for_holder(&1, &0, &1, &2),
             (50, 50)
         );
 
@@ -2255,10 +2261,7 @@ mod test {
             &0,
             &0,
         );
-        assert_eq!(
-            t.client.waterfall_claimable(&bond_id, &0, &holder),
-            (10, 0)
-        );
+        assert_eq!(t.client.waterfall_claimable(&bond_id, &0, &holder), (10, 0));
     }
 
     #[test]
@@ -2347,7 +2350,6 @@ mod test {
             credit_vintage: 2024,
             serial_number_start: 1,
             serial_number_end: 10_000,
-            
         }
     }
 
@@ -2435,7 +2437,14 @@ mod test {
         admin_nonce: u64,
     ) -> u64 {
         submit_verified_report_with_period(
-            env, t, project_id, carbon, biodiversity, admin_nonce, 1000, 2000,
+            env,
+            t,
+            project_id,
+            carbon,
+            biodiversity,
+            admin_nonce,
+            1000,
+            2000,
         )
     }
 

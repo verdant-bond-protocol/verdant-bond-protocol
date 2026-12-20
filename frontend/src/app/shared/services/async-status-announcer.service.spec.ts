@@ -135,7 +135,7 @@ describe('AsyncStatusAnnouncer', () => {
     it('regions are visually hidden but not display:none', () => {
       const region = service.getPoliteRegion();
       expect(region.style.display).not.toBe('none');
-      expect(region.style.clip).toBe('rect(0 0 0 0)');
+      expect(region.style.clip).toMatch(/^rect\(0(px)?,?\s*0(px)?,?\s*0(px)?,?\s*0(px)?\)$/);
     });
 
     it('repeated identical messages re-announce via clear-then-set', (done) => {
