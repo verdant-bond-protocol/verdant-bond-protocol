@@ -1,4 +1,5 @@
 //! Alerting when bond liabilities exceed available reserve funding.
+#![allow(deprecated)]
 //!
 //! Tracks bond liabilities (principal and coupon payment obligations) against
 //! available reserve funding (redemption escrow, liquidity buffers, and penalty reserves).
@@ -72,7 +73,11 @@ pub struct LiabilityReserveAlertManager {
 }
 
 impl LiabilityReserveAlertManager {
-    pub fn new(env: &Env, warning_threshold_bps: u64, critical_threshold_bps: u64) -> Result<Self, AlertError> {
+    pub fn new(
+        env: &Env,
+        warning_threshold_bps: u64,
+        critical_threshold_bps: u64,
+    ) -> Result<Self, AlertError> {
         if warning_threshold_bps < critical_threshold_bps || warning_threshold_bps > 10000 {
             return Err(AlertError::InvalidThreshold);
         }

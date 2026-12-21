@@ -63,7 +63,18 @@ describe('QuoteConversionService (#620)', () => {
   });
 
   it('rejects quote consumption after TTL expiry', async () => {
-    const t0 = new Date('2026-01-01T00:00:00.000Z');
+    const t0 = new Date();
+    rateSource.setRate({
+      baseCurrency: 'USD',
+      quoteCurrency: 'XLM',
+      rateNumerator: '25000000',
+      rateDenominator: '10000000',
+      scale: 7,
+      referenceRateNumerator: '25000000',
+      referenceRateDenominator: '10000000',
+      source: 'test-feed',
+      observedAt: t0,
+    });
     const quote = await service.issueQuote({
       baseCurrency: 'USD',
       quoteCurrency: 'XLM',
@@ -262,6 +273,17 @@ describe('QuoteConversionService (#620)', () => {
 
   it('returns the same result on retry with the same idempotency key and rejects mismatched payloads', async () => {
     const now = new Date();
+    rateSource.setRate({
+      baseCurrency: 'USD',
+      quoteCurrency: 'XLM',
+      rateNumerator: '25000000',
+      rateDenominator: '10000000',
+      scale: 7,
+      referenceRateNumerator: '25000000',
+      referenceRateDenominator: '10000000',
+      source: 'test-feed',
+      observedAt: now,
+    });
     const q1 = await service.issueQuote({
       baseCurrency: 'USD',
       quoteCurrency: 'XLM',
@@ -315,6 +337,17 @@ describe('QuoteConversionService (#620)', () => {
 
   it('rolls back quote consumption if conversion fails halfway', async () => {
     const now = new Date();
+    rateSource.setRate({
+      baseCurrency: 'USD',
+      quoteCurrency: 'XLM',
+      rateNumerator: '25000000',
+      rateDenominator: '10000000',
+      scale: 7,
+      referenceRateNumerator: '25000000',
+      referenceRateDenominator: '10000000',
+      source: 'test-feed',
+      observedAt: now,
+    });
     const quote = await service.issueQuote({
       baseCurrency: 'USD',
       quoteCurrency: 'XLM',

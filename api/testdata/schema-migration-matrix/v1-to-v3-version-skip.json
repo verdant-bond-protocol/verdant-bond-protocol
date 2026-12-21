@@ -1,0 +1,18 @@
+{
+  "baseline": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" },
+      "LegacyFlag": { "constructor": "LegacyFlag", "xdr_hex": "00011122" }
+    }
+  },
+  "baselineVersion": 1,
+  "candidate": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" }
+    }
+  },
+  "candidateVersions": {
+    "bond-issuer": 3
+  },
+  "suiteVersion": 3
+}

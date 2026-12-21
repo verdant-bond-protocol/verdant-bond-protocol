@@ -56,6 +56,11 @@ import {
   CancelSubscriptionDto,
   SubscriptionCancellationReceipt,
 } from './subscription-cancellation.service';
+import {
+  HolderDistributionBudgetService,
+  HolderDistributionBudgetPolicy,
+  HolderDistributionBudgetSnapshot,
+} from './holder-distribution-budget.service';
 
 @ApiTags('bonds')
 @ApiBearerAuth()
@@ -210,6 +215,75 @@ export class BondsController {
     @Query('periodIndex', ParseIntPipe) periodIndex: number,
   ): Promise<CouponBatchStatusResponse> {
     return this.bondsService.getCouponBatchStatus(id, periodIndex);
+  }
+
+  /**
+   * Query active holder distribution performance budget and recent run telemetry (#777).
+   */
+  @Get(':id/distribution-budget')
+  @UseGuards(JwtAuthGuard)
+  async getDistributionBudget(
+    @Param('id', ParseIntPipe) id: number,
+  ): Promise<HolderDistributionBudgetSnapshot> {
+    if (!this.distributionBudget) {
+      throw new NotFoundException('HolderDistributionBudgetService is not available');
+    }
+    return this.distributionBudget.getBudgetSnapshot(id);
+  }
+
+  /**
+   * Override per-bond holder distribution performance budget (#777).
+   * Restricted to maintainer/admin roles; bounds validated against hard protocol caps.
+   */
+  @Post(':id/distribution-budget')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @RequireIntent('override_distribution_budget')
+  @HttpCode(HttpStatus.OK)
+  async overrideDistributionBudget(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: Partial<HolderDistributionBudgetPolicy> & { reason?: string },
+    @Req() req: any,
+  ): Promise<HolderDistributionBudgetPolicy> {
+    if (!this.distributionBudget) {
+      throw new NotFoundException('HolderDistributionBudgetService is not available');
+    }
+    const { reason, ...patch } = body ?? {};
+    return this.distributionBudget.overrideBudget(
+      {
+        actorId: req.user?.walletAddress || req.user?.sub || '',
+        role: req.user?.role || (req.user?.isAdmin ? 'admin' : ''),
+      },
+      id,
+      patch,
+      reason,
+    );
+  }
+
+  /**
+   * Roll back a per-bond holder distribution performance budget override to protocol defaults (#777).
+   */
+  @Post(':id/distribution-budget/reset')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @RequireIntent('reset_distribution_budget')
+  @HttpCode(HttpStatus.OK)
+  async resetDistributionBudget(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { reason?: string },
+    @Req() req: any,
+  ): Promise<HolderDistributionBudgetPolicy> {
+    if (!this.distributionBudget) {
+      throw new NotFoundException('HolderDistributionBudgetService is not available');
+    }
+    return this.distributionBudget.resetBudgetOverride(
+      {
+        actorId: req.user?.walletAddress || req.user?.sub || '',
+        role: req.user?.role || (req.user?.isAdmin ? 'admin' : ''),
+      },
+      id,
+      body?.reason,
+    );
   }
 
 

@@ -173,7 +173,12 @@ fn retry_settlement(
             return Ok(prev.clone());
         }
     }
-    settle_default_waterfall(caller_is_authorized, idempotency_key, tranches, partial_loss)
+    settle_default_waterfall(
+        caller_is_authorized,
+        idempotency_key,
+        tranches,
+        partial_loss,
+    )
 }
 
 fn apply_recovery(

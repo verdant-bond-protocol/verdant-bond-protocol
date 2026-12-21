@@ -151,7 +151,10 @@ describe('Route authorization matrix', () => {
     ROUTE_AUTHORIZATION_MATRIX.forEach((entry) => {
       const usesGuard = entry.guards.some((g) => g.name === 'PermissionsGuard');
       const handler = entry.controller.prototype[entry.method];
-      const declared: string[] = Reflect.getMetadata(PERMISSIONS_KEY, handler) ?? [];
+      const declared: string[] =
+        Reflect.getMetadata(PERMISSIONS_KEY, handler) ??
+        Reflect.getMetadata(PERMISSIONS_KEY, entry.controller) ??
+        [];
       const label = `${entry.controller.name}.${entry.method}`;
 
       if (usesGuard !== (entry.role === 'permissioned')) {

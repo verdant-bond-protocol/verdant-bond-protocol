@@ -6,8 +6,10 @@ Token amounts in the protocol are Soroban `i128` minor units. A JavaScript
 a 7-decimal asset such as USDC or XLM. Any amount above that must cross the
 API as a string, or it gets rounded silently.
 
-This document defines the wire contract for those values. The first endpoint
-covered end to end is `POST /fees/preview`.
+This document defines the wire contract for those values. Covered endpoints:
+
+- `POST /fees/preview` (`IsMinorUnitsString`, non-negative `[0, i128 max]`)
+- `POST /valuations/quotes` (`IsPositiveMinorUnitsString`, strictly positive `[1, i128 max]`, further bounded by `maxAmountMinorUnits` in `QuoteConversionService`; issue #774)
 
 ## Contract
 
@@ -24,8 +26,8 @@ covered end to end is `POST /fees/preview`.
 
 Implementation:
 
-- `IsMinorUnitsString` (`api/src/common/decorators/is-minor-units-string.decorator.ts`)
-- `parseMinorUnits` and `I128_MAX` (`api/src/common/utils/bigint.util.ts`)
+- `IsMinorUnitsString` and `IsPositiveMinorUnitsString` (`api/src/common/decorators/is-minor-units-string.decorator.ts`)
+- `parseMinorUnits`, `parsePositiveMinorUnits`, and `I128_MAX` (`api/src/common/utils/bigint.util.ts`)
 - `createGlobalValidationPipe` (`api/src/common/pipes/global-validation.pipe.ts`), the production pipe, which the tests also use.
 
 ## Why JSON numbers are rejected rather than coerced
@@ -48,7 +50,7 @@ raw request value before validation, which defeats the implicit conversion.
 
 ```bash
 cd api
-npx jest fees.large-integer.contract bigint.util route-authorization
+npx jest fees.large-integer.contract quote-conversion.large-integer.contract bigint.util route-authorization
 ```
 
 `src/fees/fees.large-integer.contract.spec.ts` boots `FeesController` with

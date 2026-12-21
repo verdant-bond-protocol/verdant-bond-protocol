@@ -37,15 +37,13 @@ pub(crate) fn touch(env: &Env, key: &DataKey) {
 
 pub(crate) fn budget(env: &Env, bond_id: u64) -> RedemptionBudget {
     let key = DataKey::RedemptionBudget(bond_id);
-    let value = env
-        .storage()
+    env.storage()
         .instance()
         .get(&key)
         .unwrap_or(RedemptionBudget {
             principal_per_cycle: DEFAULT_REDEMPTION_BUDGET,
             ledgers_per_cycle: DEFAULT_REDEMPTION_CYCLE,
-        });
-    value
+        })
 }
 
 pub(crate) fn cycle(env: &Env, bond_id: u64, config: &RedemptionBudget) -> RedemptionCycle {
@@ -71,13 +69,11 @@ pub(crate) fn cycle(env: &Env, bond_id: u64, config: &RedemptionBudget) -> Redem
 
 pub(crate) fn reserved(env: &Env, bond_id: u64, holder: &Address) -> i128 {
     let key = DataKey::RedemptionReserved(bond_id, holder.clone());
-    let value = env.storage().instance().get(&key).unwrap_or(0);
-    value
+    env.storage().instance().get(&key).unwrap_or(0)
 }
 
 pub(crate) fn cursor(env: &Env, key: &DataKey) -> u64 {
-    let value = env.storage().instance().get(key).unwrap_or(0);
-    value
+    env.storage().instance().get(key).unwrap_or(0)
 }
 
 pub(crate) fn enqueue(

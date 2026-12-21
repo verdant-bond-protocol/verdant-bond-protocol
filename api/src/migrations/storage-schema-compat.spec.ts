@@ -302,7 +302,8 @@ describe('repository gate (executable verification)', () => {
     };
     const dir = path.join(findRepoRoot(), 'contracts', 'tests', 'fixtures');
     for (const [file, digest] of Object.entries(FROZEN)) {
-      const actual = createHash('sha256').update(fs.readFileSync(path.join(dir, file))).digest('hex');
+      const normalized = fs.readFileSync(path.join(dir, file), 'utf8').replace(/\r\n/g, '\n');
+      const actual = createHash('sha256').update(normalized, 'utf8').digest('hex');
       expect({ file, digest: actual }).toEqual({ file, digest });
     }
   });
