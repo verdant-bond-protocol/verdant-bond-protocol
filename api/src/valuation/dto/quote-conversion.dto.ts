@@ -1,4 +1,5 @@
-import { IsIn, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsPositiveMinorUnitsString } from '../../common/decorators/is-minor-units-string.decorator';
 import { ConversionPurpose } from '../quote-conversion.interface';
 
 const PURPOSES: readonly ConversionPurpose[] = [
@@ -17,8 +18,9 @@ export class IssueQuoteDto {
   @IsNotEmpty()
   quoteCurrency!: string;
 
-  @IsString()
-  @Matches(/^\d+$/, { message: 'amount must be a positive integer string in minor units' })
+  @IsPositiveMinorUnitsString({
+    message: 'amount must be a positive integer string in minor units',
+  })
   amount!: string;
 
   @IsIn(PURPOSES)
