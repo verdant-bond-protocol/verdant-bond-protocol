@@ -68,7 +68,9 @@ describe('MarketplaceSellComponent', () => {
   });
 
   it('shows a dismissible error when held bonds fail to load', () => {
-    apiService.getHeldBonds.and.returnValue(throwError(() => ({ status: 401, error: { message: 'Wallet required' } })));
+    apiService.getHeldBonds.and.returnValue(
+      throwError(() => new Error('Wallet required')),
+    );
     fixture = TestBed.createComponent(MarketplaceSellComponent);
     component = fixture.componentInstance;
     fixture.detectChanges();

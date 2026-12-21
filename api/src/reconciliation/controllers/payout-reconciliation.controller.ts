@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Param, Post, Query, Request, UseGuards } from '@nestjs/common';
 import { Permission } from '../../auth/rbac';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
-import { Quota } from '../../common/decorators/quota.decorator';
+import { RequireQuota } from '../../common/decorators/quota.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { QuotaResource } from '../../common/services/quota.service';
@@ -18,7 +18,7 @@ export class PayoutReconciliationController {
   constructor(private readonly payoutReconciliation: PayoutReconciliationService) {}
 
   @Post('run')
-  @Quota(QuotaResource.RECONCILE_PAYOUTS)
+  @RequireQuota(QuotaResource.RECONCILE_PAYOUTS)
   run(@Body() body: RunPayoutReconciliationInput) {
     return this.payoutReconciliation.reconcilePeriod(body);
   }

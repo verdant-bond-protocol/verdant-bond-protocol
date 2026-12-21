@@ -13,11 +13,11 @@
 import {
   SchemaVersion,
   createSchemaMetadata,
-} from './schema-versioning.ts';
+} from './schema-versioning';
 import type {
   SchemaMetadata,
   VersionedRecord,
-} from './schema-versioning.ts';
+} from './schema-versioning';
 
 export type UnknownFieldPolicy =
   | 'REJECT'            // Throws error immediately (strict mode for ledger/financial records).
@@ -214,7 +214,7 @@ export class SchemaEvolutionGuardrails {
     data: Record<string, any>,
     targetVersion: SchemaVersion,
     schema: EntitySchemaDefinition,
-  ): EgressProcessResult {
+  ): { projectedData: Record<string, any>; deprecationNotices: string[]; targetVersion: SchemaVersion } {
     const deprecationNotices: string[] = [];
     const projected: Record<string, any> = { ...data };
 

@@ -18,6 +18,8 @@ function makeContext(options: {
   };
   const setHeader = jest.fn();
   const context = {
+    getHandler: () => (() => undefined),
+    getClass: () => class MockController {},
     switchToHttp: () => ({
       getRequest: () => request,
       getResponse: () => ({ setHeader }),
@@ -27,7 +29,10 @@ function makeContext(options: {
 }
 
 function makeGuard(metadata: unknown, service: RiskService) {
-  const reflector = { get: jest.fn(() => metadata) } as any;
+  const reflector = {
+    get: jest.fn(() => metadata),
+    getAllAndOverride: jest.fn(() => metadata),
+  } as any;
   return new RiskGuard(reflector, service);
 }
 

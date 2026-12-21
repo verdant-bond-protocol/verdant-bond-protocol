@@ -18,7 +18,7 @@ describe('investor workflow services', () => {
     });
 
     it('does not expose raw thresholds in the user-facing summary', () => {
-      const assessment = service.assess({ counterpartyId: 'issuer-1', covenantBreaches: 2 });
+      const assessment = service.assess({ counterpartyId: 'issuer-1', kycVerified: true, covenantBreaches: 2 });
       expect(assessment.userSummary).toEqual(expect.objectContaining({ visibility: 'public', bucket: 'medium' }));
       expect(JSON.stringify(assessment.userSummary)).not.toContain('score');
       expect(assessment.maintainerDetail.signals.score).toBe(40);

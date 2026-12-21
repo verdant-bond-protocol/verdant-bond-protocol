@@ -56,11 +56,15 @@ describe('BondDetailComponent (issue #4 refresh model)', () => {
     ...overrides,
   });
 
+  let txStatus: 'pending' | 'confirmed' | 'failed';
+
   beforeEach(async () => {
     apiService = jasmine.createSpyObj('ApiService', [
       'getBondDetail', 'subscribeToBond', 'claimCredits', 'transferBond',
       'sweepUndistributed', 'getCouponEligibility', 'getClaimableCredits', 'getTransactionStatus',
+      'generateIdempotencyKey',
     ]);
+    apiService.generateIdempotencyKey.and.returnValue('idem-1');
     localStorage.removeItem('nbs_pending_txs');
     txStatus = 'pending';
     apiService.getTransactionStatus.and.callFake((hash: string) => of({ hash, status: txStatus }));
@@ -91,8 +95,7 @@ describe('BondDetailComponent (issue #4 refresh model)', () => {
           useValue: { snapshot: { paramMap: { get: () => '1' } } },
         },
         { provide: ApiService, useValue: apiService },
-        { provide: AuthService, useValue: { isAuthenticated } },
-        { provide: PendingTransactionsService, useValue: jasmine.createSpyObj('PendingTransactionsService', ['register']) },
+        { provide: AuthService, useValue: { isAuthenticated, sessionReady: isAuthenticated, hasRole: () => true } },
         WalletService,
       ],
     }).compileComponents();
@@ -317,7 +320,7 @@ describe('BondDetailComponent (issue #4 refresh model)', () => {
     tick();
     fixture.detectChanges();
 
-    expect(apiService.subscribeToBond).toHaveBeenCalledWith(1, 10);
+    expect(apiService.subscribeToBond).toHaveBeenCalledWith(1, 10, 'idem-1');
     expect(apiService.getBondDetail).toHaveBeenCalledTimes(2);
     discardPeriodicTasks();
   }));
@@ -332,7 +335,7 @@ describe('BondDetailComponent (issue #4 refresh model)', () => {
     tick();
     fixture.detectChanges();
 
-    expect(apiService.transferBond).toHaveBeenCalledWith(1, 'GDEST', 5);
+    expect(apiService.transferBond).toHaveBeenCalledWith(1, 'GDEST', 5, 'idem-1');
     expect(apiService.getBondDetail).toHaveBeenCalledTimes(2);
     discardPeriodicTasks();
   }));

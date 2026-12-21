@@ -41,8 +41,9 @@ describe('Idempotency duplicate-submission concurrency coverage (#731)', () => {
     };
 
     const p1 = lastValueFrom(await interceptor.intercept(makeContext('k1', body), handler as any));
-    await expect(interceptor.intercept(makeContext('k1', body), handler as any)).rejects.toBeInstanceOf(ConflictException);
+    await expect(async () => interceptor.intercept(makeContext('k1', body), handler as any)).rejects.toBeInstanceOf(ConflictException);
     const r1 = await p1;
+    await new Promise((resolve) => setTimeout(resolve, 5));
 
     expect(r1).toEqual({ ok: true, executions: 1 });
     expect(executions).toBe(1);

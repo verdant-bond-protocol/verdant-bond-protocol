@@ -1,20 +1,18 @@
 #![no_std]
-mod errors;
-mod types;
 mod coupon_pause;
-mod scoped_pause;
+mod errors;
 mod jurisdiction_versioning;
-mod settlement_reconciliation;
-mod methodology_snapshot;
 mod liability_reserve_alert;
-pub use errors::*;
-pub use types::*;
+mod methodology_snapshot;
+mod settlement_reconciliation;
+mod types;
 pub use coupon_pause::*;
-pub use scoped_pause::*;
+pub use errors::*;
 pub use jurisdiction_versioning::*;
-pub use settlement_reconciliation::*;
-pub use methodology_snapshot::*;
 pub use liability_reserve_alert::*;
+pub use methodology_snapshot::*;
+pub use settlement_reconciliation::*;
+pub use types::*;
 
 #[cfg(test)]
 mod tests;

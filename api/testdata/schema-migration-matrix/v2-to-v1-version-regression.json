@@ -1,0 +1,17 @@
+{
+  "baseline": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0002aabb" }
+    }
+  },
+  "baselineVersion": 2,
+  "candidate": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0002aabb" }
+    }
+  },
+  "candidateVersions": {
+    "bond-issuer": 1
+  },
+  "suiteVersion": 1
+}

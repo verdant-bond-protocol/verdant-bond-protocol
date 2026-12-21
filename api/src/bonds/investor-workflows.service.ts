@@ -144,7 +144,7 @@ export class CounterpartyRiskService {
           lateReports: input.lateReports,
           manualOverride: input.manualOverride,
           overrideReason: input.overrideReason,
-          score,
+          score: score ?? undefined,
         },
       },
     };

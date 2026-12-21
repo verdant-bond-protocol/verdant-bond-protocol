@@ -32,20 +32,14 @@ impl PauseState {
 
 /// Pause coupon distribution for a bond. Idempotent — pausing an already
 /// paused bond is a no-op.
-pub fn pause_distribution(
-    env: &Env,
-    admin: &Address,
-    bond_id: u64,
-    reason: &str,
-) -> PauseState {
+pub fn pause_distribution(env: &Env, admin: &Address, _bond_id: u64, reason: &str) -> PauseState {
     admin.require_auth();
-    let state = PauseState {
+    PauseState {
         paused: true,
         paused_by: Some(admin.clone()),
         paused_at: Some(env.ledger().timestamp()),
         reason: soroban_sdk::String::from_str(env, reason),
-    };
-    state
+    }
 }
 
 /// Resume coupon distribution for a bond. Idempotent — resuming an active
