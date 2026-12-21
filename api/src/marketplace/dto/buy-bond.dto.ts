@@ -27,4 +27,13 @@ export class BuyBondDto {
   @Min(0)
   @Max(10000)
   maxPriceImpactBps?: number;
+
+  /** Signed order timestamps in epoch ms (#772). Required for signed orders. */
+  @IsInt()
+  @Min(1)
+  signedAt: number;
+
+  @IsInt()
+  @Min(1)
+  expiresAt: number;
 }
