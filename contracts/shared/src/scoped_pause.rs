@@ -42,7 +42,12 @@ impl ScopedPauseState {
 
 /// Pauses one scope. Idempotent: pausing an already paused scope returns the
 /// same flags (timestamp and actor are still recorded for audit).
-pub fn pause_scope(env: &Env, admin: &Address, state: &ScopedPauseState, scope: PauseScope) -> ScopedPauseState {
+pub fn pause_scope(
+    env: &Env,
+    admin: &Address,
+    state: &ScopedPauseState,
+    scope: PauseScope,
+) -> ScopedPauseState {
     admin.require_auth();
     let mut next = state.clone();
     match scope {
@@ -55,7 +60,12 @@ pub fn pause_scope(env: &Env, admin: &Address, state: &ScopedPauseState, scope: 
 }
 
 /// Resumes one scope. Idempotent. The other scope is unaffected.
-pub fn resume_scope(env: &Env, admin: &Address, state: &ScopedPauseState, scope: PauseScope) -> ScopedPauseState {
+pub fn resume_scope(
+    env: &Env,
+    admin: &Address,
+    state: &ScopedPauseState,
+    scope: PauseScope,
+) -> ScopedPauseState {
     admin.require_auth();
     let mut next = state.clone();
     match scope {
@@ -68,7 +78,11 @@ pub fn resume_scope(env: &Env, admin: &Address, state: &ScopedPauseState, scope:
 }
 
 /// Guard for claim paths. Returns the reason string callers should surface.
-pub fn check_scope_open(env: &Env, state: &ScopedPauseState, scope: PauseScope) -> Result<(), String> {
+pub fn check_scope_open(
+    env: &Env,
+    state: &ScopedPauseState,
+    scope: PauseScope,
+) -> Result<(), String> {
     if state.is_paused(scope) {
         let reason = match scope {
             PauseScope::Claims => "claims are paused",

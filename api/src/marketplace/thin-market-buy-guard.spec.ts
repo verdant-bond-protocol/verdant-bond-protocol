@@ -24,6 +24,10 @@ describe('DexService.buyBondTokens thin-market guard (#638)', () => {
   });
   // Thin book: one cheap ask, one outlier 80% above it.
   const book = [order(1, '100'), order(2, '180')];
+  const signedWindow = () => {
+    const now = Date.now();
+    return { signedAt: now, expiresAt: now + 60_000 };
+  };
 
   function build() {
     const invokeContractMethod = jest.fn().mockResolvedValue({ transactionHash: 'tx' });
@@ -49,13 +53,15 @@ describe('DexService.buyBondTokens thin-market guard (#638)', () => {
 
   it('normal path: buys the best ask', async () => {
     const { svc, invokeContractMethod } = build();
-    await expect(svc.buyBondTokens({ orderId: 1, amount: 10, maxPrice: 100 }, BUYER)).resolves.toMatchObject({ transactionHash: 'tx' });
+    await expect(
+      svc.buyBondTokens({ orderId: 1, amount: 10, maxPrice: 100, ...signedWindow() }, BUYER),
+    ).resolves.toMatchObject({ transactionHash: 'tx' });
     expect(invokeContractMethod).toHaveBeenCalledTimes(1);
   });
 
   it('failure path: rejects the outlier ask with PRICE_IMPACT_EXCEEDED and makes no contract call', async () => {
     const { svc, invokeContractMethod } = build();
-    const attempt = svc.buyBondTokens({ orderId: 2, amount: 10, maxPrice: 180 }, BUYER);
+    const attempt = svc.buyBondTokens({ orderId: 2, amount: 10, maxPrice: 180, ...signedWindow() }, BUYER);
     await expect(attempt).rejects.toBeInstanceOf(ApiProblemException);
     await expect(attempt).rejects.toMatchObject({
       code: ErrorCode.PRICE_IMPACT_EXCEEDED,
@@ -69,12 +75,12 @@ describe('DexService.buyBondTokens thin-market guard (#638)', () => {
     book.push(order(3, '105'));
     try {
       await expect(
-        svc.buyBondTokens({ orderId: 3, amount: 10, maxPrice: 105, maxPriceImpactBps: 100 }, BUYER),
+        svc.buyBondTokens({ orderId: 3, amount: 10, maxPrice: 105, maxPriceImpactBps: 100, ...signedWindow() }, BUYER),
       ).rejects.toMatchObject({ context: expect.objectContaining({ limitSource: 'caller', maxAllowedImpactBps: 100 }) });
       expect(invokeContractMethod).not.toHaveBeenCalled();
 
       // Retry path: same order, tolerance that covers the 500 bps premium.
-      await svc.buyBondTokens({ orderId: 3, amount: 10, maxPrice: 105, maxPriceImpactBps: 500 }, BUYER);
+      await svc.buyBondTokens({ orderId: 3, amount: 10, maxPrice: 105, maxPriceImpactBps: 500, ...signedWindow() }, BUYER);
       expect(invokeContractMethod).toHaveBeenCalledTimes(1);
     } finally {
       book.pop();
@@ -85,12 +91,12 @@ describe('DexService.buyBondTokens thin-market guard (#638)', () => {
     const { svc, invokeContractMethod } = build();
     let bestOrderId: number | undefined;
     try {
-      await svc.buyBondTokens({ orderId: 2, amount: 10, maxPrice: 180 }, BUYER);
+      await svc.buyBondTokens({ orderId: 2, amount: 10, maxPrice: 180, ...signedWindow() }, BUYER);
     } catch (error) {
       bestOrderId = (error as ApiProblemException).context?.bestOrderId as number;
     }
     expect(bestOrderId).toBe(1);
-    await svc.buyBondTokens({ orderId: bestOrderId!, amount: 10, maxPrice: 100 }, BUYER);
+    await svc.buyBondTokens({ orderId: bestOrderId!, amount: 10, maxPrice: 100, ...signedWindow() }, BUYER);
     expect(invokeContractMethod).toHaveBeenCalledTimes(1);
   });
 });
