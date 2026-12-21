@@ -97,15 +97,14 @@ describe('QuoteConversionService (#620)', () => {
   });
 
   it('rejects double use and allows only one winner under concurrent requests', async () => {
-    const t0 = new Date();
     const quote = await service.issueQuote({
       baseCurrency: 'USD',
       quoteCurrency: 'XLM',
       amount: '1000',
       account: ACCOUNT_A,
       purpose: 'bond_subscription',
-      now: t0,
     });
+    const t0 = new Date(quote.issuedAt);
 
     const [r1, r2, r3] = await Promise.allSettled([
       service.consumeQuote({ quoteId: quote.id, account: ACCOUNT_A, purpose: 'bond_subscription', now: t0 }),
@@ -123,15 +122,14 @@ describe('QuoteConversionService (#620)', () => {
   });
 
   it('rejects consumption by wrong account or wrong purpose', async () => {
-    const t0 = new Date();
     const quote = await service.issueQuote({
       baseCurrency: 'USD',
       quoteCurrency: 'XLM',
       amount: '1000',
       account: ACCOUNT_A,
       purpose: 'bond_subscription',
-      now: t0,
     });
+    const t0 = new Date(quote.issuedAt);
 
     await expect(
       service.consumeQuote({

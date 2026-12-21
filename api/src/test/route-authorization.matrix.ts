@@ -74,6 +74,9 @@ export interface RouteAuthEntry {
 export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   // ---- Background jobs / recovery ----
   { controller: JobsController, method: 'enqueueJob', httpMethod: 'POST', path: 'api/v1/jobs/enqueue', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
+  { controller: JobsController, method: 'getWorkerStatus', httpMethod: 'GET', path: 'api/v1/jobs/worker/status', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
+  { controller: JobsController, method: 'pauseWorker', httpMethod: 'POST', path: 'api/v1/jobs/worker/pause', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: true },
+  { controller: JobsController, method: 'resumeWorker', httpMethod: 'POST', path: 'api/v1/jobs/worker/resume', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: true },
   { controller: JobsController, method: 'getJob', httpMethod: 'GET', path: 'api/v1/jobs/:jobId', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: JobsController, method: 'getQueueStatus', httpMethod: 'GET', path: 'api/v1/jobs/queue/status', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
   { controller: JobsController, method: 'getDeadLetterJobs', httpMethod: 'GET', path: 'api/v1/jobs/dead-letter/list', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
@@ -125,6 +128,9 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: BondsController, method: 'verifyRestore', httpMethod: 'POST', path: 'bonds/:id/verify-restore', guards: [], role: 'public', mutation: true },
   { controller: BondsController, method: 'restoreMaturedRecord', httpMethod: 'POST', path: 'bonds/:id/restore', guards: [], role: 'public', mutation: true },
   { controller: BondsController, method: 'getArchivalLifecycle', httpMethod: 'GET', path: 'bonds/:id/lifecycle', guards: [], role: 'public', mutation: false },
+  { controller: BondsController, method: 'evaluatePreDistributionReserve', httpMethod: 'POST', path: 'bonds/:id/reserve-alert/pre-distribution', guards: [JwtAuthGuard, PermissionsGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
+  { controller: BondsController, method: 'getPreDistributionReserveReadiness', httpMethod: 'GET', path: 'bonds/:id/reserve-alert/pre-distribution', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
+  { controller: BondsController, method: 'approvePreDistributionOverride', httpMethod: 'POST', path: 'bonds/:id/reserve-alert/override', guards: [JwtAuthGuard, PermissionsGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
 
   // Oracle
   { controller: OracleController, method: 'submitReport', httpMethod: 'POST', path: 'oracle/reports', guards: [], role: 'wallet-header', mutation: true },

@@ -20,6 +20,7 @@ import {
   ConflictException,
   ForbiddenException,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { LiabilityReserveAlertService } from '../../bonds/liability-reserve-alert.service';
@@ -131,7 +132,8 @@ async function reserveAlertMutationScenario(seed: number, mode: ReplayMode) {
       if (
         err instanceof BadRequestException ||
         err instanceof ConflictException ||
-        err instanceof ForbiddenException
+        err instanceof ForbiddenException ||
+        err instanceof NotFoundException
       ) {
         return { outcome: 'rejected' as const, reason: err.message };
       }
