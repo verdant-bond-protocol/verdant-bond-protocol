@@ -1401,7 +1401,7 @@ impl OracleConsumer {
             .instance()
             .set(&DataKey::Provider(provider.clone()), &p);
 
-                env.events()
+        env.events()
             .publish((Symbol::new(&env, "stake_withdrawn"),), (provider, amount));
 
         Ok(())
@@ -1554,7 +1554,12 @@ pub fn preview_slash(
     })
 }
 
-fn try_preview_slash(env: &Env, provider: &Address, report_id: u64) -> Result<SlashPreview, OracleError> {
+#[allow(dead_code)]
+fn try_preview_slash(
+    env: &Env,
+    provider: &Address,
+    report_id: u64,
+) -> Result<SlashPreview, OracleError> {
     let preview = preview_slash(env, provider, report_id)?;
     Ok(preview)
 }
@@ -2995,8 +3000,11 @@ mod test {
         // Stake change/slash after verification
         client.slash_provider(&admin, &provider, &report_id, &3);
         let p_after = client.get_provider(&provider);
-        assert_eq!(p_after.stake, 50000 - (50000 * SLASH_PENALTY_PPM / 1_000_000));
-        
+        assert_eq!(
+            p_after.stake,
+            50000 - (50000 * SLASH_PENALTY_PPM / 1_000_000)
+        );
+
         let report_after_slash = client.get_report(&report_id);
         assert_eq!(
             report_after_slash.provider_stake_at_verification,
@@ -3032,12 +3040,12 @@ mod test {
             &1,
         );
 
-        let preview = client.preview_slash(&provider, &report_id);
+        let preview = client.preview_slash(&report_id, &0);
         assert_eq!(preview.report_id, report_id);
         assert_eq!(preview.current_stake, 50000);
         assert_eq!(preview.penalty, 5000); // 10% of 50000
         assert_eq!(preview.remaining_stake, 45000);
-        assert_eq!(preview.active_after, true);
+        assert!(preview.active_after);
     }
 
     #[test]
@@ -3075,7 +3083,7 @@ mod test {
         assert_eq!(preview.current_stake, 45000);
         assert_eq!(preview.penalty, 4500); // 10% of 45000
         assert_eq!(preview.remaining_stake, 40500);
-        assert_eq!(preview.active_after, true);
+        assert!(preview.active_after);
     }
 
     #[test]
@@ -3130,7 +3138,7 @@ mod test {
         client.register_provider(&admin, &provider, &Symbol::new(&env, "verra_vcs"), &0);
 
         // Try preview with non-existent report ID
-        let result = client.try_preview_slash(&provider, &999);
+        let result = client.try_preview_slash(&999, &0);
         assert_eq!(result, Err(Ok(OracleError::ReportNotFound)));
     }
 
@@ -3273,12 +3281,7 @@ mod test {
         let contract_id = env.register(OracleConsumer, (admin.clone(),));
         let client = OracleConsumerClient::new(&env, &contract_id);
 
-        client.register_provider(
-            &admin,
-            &provider,
-            &Symbol::new(&env, "verra_vcs"),
-            &0,
-        );
+        client.register_provider(&admin, &provider, &Symbol::new(&env, "verra_vcs"), &0);
         assert_eq!(client.get_active_signer(&provider), provider);
 
         // Unauthorized caller cannot rotate signer.
@@ -3308,8 +3311,8 @@ mod test {
             Err(Ok(OracleError::Unauthorized))
         );
 
-        // Recovery: provider rotates to a fresh signer (nonce 2).
-        client.rotate_provider_signer(&provider, &provider, &recovery_signer, &2);
+        // Recovery: provider rotates to a fresh signer (failed call above reverted nonce 1).
+        client.rotate_provider_signer(&provider, &provider, &recovery_signer, &1);
         assert_eq!(client.get_active_signer(&provider), recovery_signer);
         assert!(!client.is_signer_revoked(&recovery_signer));
     }

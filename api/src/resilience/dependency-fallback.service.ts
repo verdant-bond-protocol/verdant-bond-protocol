@@ -86,7 +86,7 @@ export class DependencyFallbackService {
     if (healthy) {
       this.recordSuccess(dependency, Date.now() - (responseTime || 0));
     } else {
-      this.recordFailure(dependency, new Error(error), undefined);
+      void this.recordFailure(dependency, new Error(error), undefined).catch(() => undefined);
     }
 
     this.telemetry.recordMetric(`dependency.health.${dependency}`, healthy ? 1 : 0, {

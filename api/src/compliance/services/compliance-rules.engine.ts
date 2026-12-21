@@ -30,6 +30,20 @@ export class ComplianceRulesEngine {
     );
   }
 
+  /**
+   * Activates a previously registered ruleset version (used by jurisdiction-rule
+   * migrations and rollbacks, #779).
+   */
+  activateRuleset(version: string): VersionedRuleset {
+    const target = this.rulesets.get(version);
+    if (!target) {
+      throw new Error(`Ruleset version ${version} is not registered`);
+    }
+    this.activeVersion = version;
+    this.logger.log(`Activated versioned ruleset ${version}`);
+    return target;
+  }
+
   getActiveRuleset(): VersionedRuleset {
     return this.rulesets.get(this.activeVersion)!;
   }

@@ -142,40 +142,36 @@ fn build_fixture(
 /// Deterministic set of outstanding-position fixtures covering the lifecycle of
 /// a bond's holder positions.
 pub fn generate_bond_position_fixtures(env: &Env) -> Vec<BondPositionFixture> {
-    let mut fixtures = Vec::new();
-
-    // Partially subscribed: two outstanding positions, nothing redeemed yet.
-    fixtures.push(build_fixture(
-        env,
-        "partially-subscribed",
-        1,
-        &[400_000_000, 100_000_000],
-        0,
-        BondStatus::Active,
-    ));
-
-    // Matured: two positions with part of the supply moved into the pool.
-    fixtures.push(build_fixture(
-        env,
-        "with-redemption-pool",
-        2,
-        &[250_000_000, 250_000_000],
-        500_000_000,
-        BondStatus::Matured,
-    ));
-
-    // Fully redeemed: no outstanding positions remain; the whole supply is in
-    // the redemption pool pending a sweep.
-    fixtures.push(build_fixture(
-        env,
-        "fully-redeemed",
-        3,
-        &[],
-        TOTAL_SUPPLY,
-        BondStatus::Matured,
-    ));
-
-    fixtures
+    alloc::vec![
+        // Partially subscribed: two outstanding positions, nothing redeemed yet.
+        build_fixture(
+            env,
+            "partially-subscribed",
+            1,
+            &[400_000_000, 100_000_000],
+            0,
+            BondStatus::Active,
+        ),
+        // Matured: two positions with part of the supply moved into the pool.
+        build_fixture(
+            env,
+            "with-redemption-pool",
+            2,
+            &[250_000_000, 250_000_000],
+            500_000_000,
+            BondStatus::Matured,
+        ),
+        // Fully redeemed: no outstanding positions remain; the whole supply is in
+        // the redemption pool pending a sweep.
+        build_fixture(
+            env,
+            "fully-redeemed",
+            3,
+            &[],
+            TOTAL_SUPPLY,
+            BondStatus::Matured,
+        ),
+    ]
 }
 
 /// Find a fixture by scenario name (for tests and migration tooling).

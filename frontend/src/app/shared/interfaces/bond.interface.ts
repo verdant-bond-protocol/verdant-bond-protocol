@@ -216,6 +216,29 @@ export interface TransactionStatusResponse {
   status: TransactionStatus;
 }
 
+export interface PortfolioClaimableCredit {
+  bondId: number;
+  amount: string;
+}
+
+export interface PortfolioRetiredCredit {
+  id: number;
+  bondId: number;
+  amount: string;
+  creditType: string;
+  retiredAt: number;
+}
+
+export interface PortfolioResponse {
+  walletAddress?: string;
+  bondsHeld: HeldBond[];
+  openListings: Order[];
+  claimableCredits: PortfolioClaimableCredit[];
+  retiredCredits: PortfolioRetiredCredit[];
+  pendingActions: Array<Record<string, unknown>>;
+  loadedAt?: string;
+}
+
 export interface CouponDistributionResponse {
   bondId: number;
   periodIndex: number;

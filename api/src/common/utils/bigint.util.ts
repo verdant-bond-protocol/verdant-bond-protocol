@@ -67,3 +67,16 @@ export function parseMinorUnits(value: unknown): bigint | null {
   const parsed = BigInt(value);
   return parsed <= I128_MAX ? parsed : null;
 }
+
+/**
+ * Parse a strictly positive (> 0) wire-format minor-unit amount bounded by
+ * `max` (defaults to `I128_MAX`). Rejects zero, JSON numbers, signs,
+ * whitespace, and strings longer than `MAX_MINOR_UNITS_STRING_LENGTH`.
+ */
+export function parsePositiveMinorUnits(value: unknown, max: bigint = I128_MAX): bigint | null {
+  const parsed = parseMinorUnits(value);
+  if (parsed === null || parsed <= 0n || parsed > max) {
+    return null;
+  }
+  return parsed;
+}

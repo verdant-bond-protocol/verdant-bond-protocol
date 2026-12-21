@@ -162,7 +162,6 @@ fn set_execution_nonce(env: &Env, target: &Address, nonce: u64) {
         .set(&DataKey::ExecutionNonce(target.clone()), &nonce);
 }
 
-
 fn is_emergency_method(env: &Env, method: &Symbol) -> bool {
     *method == Symbol::new(env, "pause")
         || *method == Symbol::new(env, "emergency_pause")
@@ -208,12 +207,7 @@ fn get_method_min_track(env: &Env, target: &Address, method: &Symbol) -> Governa
     }
 }
 
-fn set_method_min_track(
-    env: &Env,
-    target: &Address,
-    method: &Symbol,
-    min_track: GovernanceTrack,
-) {
+fn set_method_min_track(env: &Env, target: &Address, method: &Symbol, min_track: GovernanceTrack) {
     env.storage().instance().set(
         &DataKey::MethodMinTrack(target.clone(), method.clone()),
         &min_track,
@@ -462,7 +456,6 @@ impl Governance {
         Ok(())
     }
 
-    
     pub fn allow_method_with_track(
         env: Env,
         caller: Address,
@@ -554,10 +547,11 @@ impl Governance {
         let is_emergency = is_emergency_method(&env, &method);
         let min_track = get_method_min_track(&env, &target, &method);
 
-        if track == GovernanceTrack::Emergency {
-            if !is_emergency && min_track != GovernanceTrack::Emergency {
-                return Err(GovernanceError::InvalidTrack);
-            }
+        if track == GovernanceTrack::Emergency
+            && !is_emergency
+            && min_track != GovernanceTrack::Emergency
+        {
+            return Err(GovernanceError::InvalidTrack);
         }
 
         // 2. Minimum risk track validation: Critical operations cannot be proposed on Routine or Emergency track
@@ -2044,13 +2038,7 @@ mod test {
         assert_ne!(unallowed.error_code, 0);
 
         // Retry path: allow-list method with Critical min track and re-simulate.
-        client.allow_method_with_track(
-            &signer,
-            &target,
-            &method,
-            &GovernanceTrack::Critical,
-            &0,
-        );
+        client.allow_method_with_track(&signer, &target, &method, &GovernanceTrack::Critical, &0);
 
         // Failure path 2: Routine track rejected for Critical method.
         let wrong_track = client.simulate_parameter_change(
@@ -2099,5 +2087,4 @@ mod test {
         assert_eq!(ok.error_code, 0);
         assert_eq!(client.proposal_count(), 0);
     }
-
 }

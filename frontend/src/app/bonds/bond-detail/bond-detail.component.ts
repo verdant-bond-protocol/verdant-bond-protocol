@@ -4,17 +4,19 @@ import { RouterModule, ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { ApiService, CouponEligibility } from '../../shared/services/api.service';
 import { WalletService } from '../../auth/wallet.service';
+import { AuthService } from '../../auth/auth.service';
 import { StatusBadgeComponent } from '../../shared/components/status-badge/status-badge.component';
 import { LoadingSpinnerComponent } from '../../shared/components/loading-spinner/loading-spinner.component';
 import { BondDetailReloadCoordinator } from './bond-detail.reload-coordinator';
 import { ConnectPromptComponent } from '../../shared/components/connect-prompt/connect-prompt.component';
 import { AdminSecretPromptComponent } from '../../shared/components/admin-secret-prompt/admin-secret-prompt.component';
+import { CreditQuantityComponent } from '../../shared/components/credit-quantity/credit-quantity.component';
 import { AdminAccessService } from '../../shared/services/admin-access.service';
 import { AdminIntentService } from '../../shared/services/admin-intent.service';
 import { Bond, ClaimableCreditsResponse } from '../../shared/interfaces/bond.interface';
 import { formatCreditMinorUnits } from '../../shared/utils/credit-format';
 import { appErrorMessage } from '../../shared/errors/api-error';
-import { PendingTransactionsService } from '../../shared/services/pending-transactions.service';
+import { PendingTransactionsService, PendingTx } from '../../shared/services/pending-transactions.service';
 import {
   OperationQueueService, QueuedOperationInput, isTransientFailure,
 } from '../../shared/services/operation-queue.service';
@@ -502,7 +504,6 @@ export class BondDetailComponent implements OnInit, OnDestroy {
   private readonly adminAccess = inject(AdminAccessService);
   readonly adminIntent = inject(AdminIntentService);
   private readonly coordinator = inject(BondDetailReloadCoordinator);
-  private readonly pendingTx = inject(PendingTransactionsService);
 
   /**
    * Every panel (summary, holders, coupon, maturity) is derived from the single

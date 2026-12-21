@@ -9,7 +9,10 @@ import { HolderIndexService } from './holder-index.service';
 import { StaleIndexDetectionService } from './stale-index-detection.service';
 import { MaturedBondArchivalService } from './matured-bond-archival.service';
 import { LiabilityReserveAlertService } from './liability-reserve-alert.service';
+import { PreDistributionReserveAlertService } from './pre-distribution-reserve-alert.service';
 import { SubscriptionCancellationService } from './subscription-cancellation.service';
+import { HolderDistributionBudgetService } from './holder-distribution-budget.service';
+import { CouponBacktestService } from './coupon-backtest.service';
 
 @Module({
   imports: [OracleModule, ComplianceModule],
@@ -22,7 +25,10 @@ import { SubscriptionCancellationService } from './subscription-cancellation.ser
     StaleIndexDetectionService,
     MaturedBondArchivalService,
     LiabilityReserveAlertService,
+    PreDistributionReserveAlertService,
     SubscriptionCancellationService,
+    HolderDistributionBudgetService,
+    CouponBacktestService,
   ],
   exports: [
     BondsService,
@@ -32,7 +38,10 @@ import { SubscriptionCancellationService } from './subscription-cancellation.ser
     StaleIndexDetectionService,
     MaturedBondArchivalService,
     LiabilityReserveAlertService,
+    PreDistributionReserveAlertService,
     SubscriptionCancellationService,
+    HolderDistributionBudgetService,
+    CouponBacktestService,
   ],
 })
 export class BondsModule {}
