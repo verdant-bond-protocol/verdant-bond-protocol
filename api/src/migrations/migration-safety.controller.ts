@@ -26,6 +26,12 @@ import {
   evaluateSchemaMigrationMatrix,
   loadSchemaMigrationMatrix,
 } from './schema-migration-matrix';
+import {
+  BondPositionMigrationDryRunReport,
+  LiveBondPosition,
+  loadLiveBondPositionFixtures,
+  runBondPositionMigrationDryRun,
+} from './bond-position-migration-dry-run';
 
 /**
  * Migration safety API (issue #263).
@@ -162,5 +168,63 @@ export class MigrationSafetyController {
       },
       loaded.manifest.schemaVersion,
     );
+  }
+
+  /**
+   * Storage migration dry-run for live bond positions (#776). Read-only.
+   * Simulates upgrading live bond positions and verifies financial invariants
+   * before and after the simulated rewrite without mutating state.
+   */
+  @Post('bond-positions/dry-run')
+  async bondPositionMigrationDryRun(
+    @Body()
+    body?: {
+      targetVersion?: number;
+      batchSize?: number;
+      resumeAfterBondId?: number;
+      governanceApproved?: boolean;
+      migrationWindowOpen?: boolean;
+      positions?: LiveBondPosition[];
+    },
+  ): Promise<BondPositionMigrationDryRunReport> {
+    if (
+      body?.targetVersion !== undefined &&
+      (!Number.isInteger(body.targetVersion) || body.targetVersion <= 0)
+    ) {
+      throw new BadRequestException('targetVersion must be a positive integer');
+    }
+    if (
+      body?.batchSize !== undefined &&
+      (!Number.isInteger(body.batchSize) || body.batchSize <= 0)
+    ) {
+      throw new BadRequestException('batchSize must be a positive integer');
+    }
+    if (
+      body?.resumeAfterBondId !== undefined &&
+      (!Number.isInteger(body.resumeAfterBondId) || body.resumeAfterBondId < 0)
+    ) {
+      throw new BadRequestException('resumeAfterBondId must be a non-negative integer');
+    }
+
+    let positions: LiveBondPosition[];
+    if (body?.positions !== undefined) {
+      positions = body.positions;
+    } else {
+      try {
+        positions = loadLiveBondPositionFixtures();
+      } catch (error) {
+        throw new ServiceUnavailableException(
+          `bond position fixtures unavailable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    return runBondPositionMigrationDryRun(positions, {
+      targetVersion: body?.targetVersion,
+      batchSize: body?.batchSize,
+      resumeAfterBondId: body?.resumeAfterBondId,
+      governanceApproved: body?.governanceApproved,
+      migrationWindowOpen: body?.migrationWindowOpen,
+    });
   }
 }
