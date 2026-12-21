@@ -23,6 +23,8 @@ export interface OpsDashboardResponse {
     oracle: HealthIndicator;
     marketplace: HealthIndicator;
     bonds: HealthIndicator;
+    /** Reserve-to-liability coverage breaches (#782). */
+    reserves: HealthIndicator;
   };
   unresolvedExceptions: UnresolvedException[];
   staleRecords: StaleRecord[];
