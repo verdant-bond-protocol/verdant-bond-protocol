@@ -112,3 +112,20 @@ replay trace: ["admin#1:set","api-1#1:set", ...]
 - **No production code paths are changed for testing.** The scheduler sits
   under the real `RedisService`, as the chaos harness does. The only
   production hook is `JobQueueService.pause`, a protected sleep.
+
+### Multi-actor reserve alert & stuck-recovery mutations (#649)
+
+`api/src/test/replay/multi-actor-mutations.spec.ts` exercises deterministic
+interleavings across two additional multi-actor mutation domains:
+
+1. **Reserve alert & pre-distribution readiness (`PreDistributionReserveAlertService` + `LiabilityReserveAlertService`)**:
+   - Concurrent scanners (`scanner-a`, `scanner-b`) race with `risk-officer`
+     acknowledgement/override, `unauth-investor` bypass attempts, and `treasury`
+     reserve replenishment.
+   - Verifies shortfall conservation (`shortfall = max(0, required - reserves)`),
+     bounded coverage (`0 <= coverageBps <= 10000`), and strict rejection of
+     unauthorized actors (`ForbiddenException`).
+2. **Stuck-job recovery vs. live workers (`JobQueueService.recoverStuckJobs` + `WorkerService`)**:
+   - Concurrent sweepers race with active workers and Redis write faults.
+   - Verifies zero double-execution, fail-closed lock retention on Redis write
+     failure, and admin-only authorization on privileged job submission.
