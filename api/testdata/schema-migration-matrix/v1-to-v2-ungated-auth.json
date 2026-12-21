@@ -1,0 +1,36 @@
+{
+  "baseline": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" },
+      "LegacyFlag": { "constructor": "LegacyFlag", "xdr_hex": "00011122" }
+    }
+  },
+  "baselineVersion": 1,
+  "candidate": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" }
+    }
+  },
+  "candidateVersions": {
+    "bond-issuer": 2
+  },
+  "suiteVersion": 2,
+  "plan": {
+    "fromVersion": 1,
+    "toVersion": 2,
+    "status": "ready",
+    "baseline": "storage_keys.v1.json",
+    "description": "Retire LegacyFlag without governance timelock gate.",
+    "rollback": "Re-seed LegacyFlag from v1 snapshot.",
+    "steps": [
+      {
+        "contract": "bond-issuer",
+        "key": "LegacyFlag",
+        "action": "retire",
+        "description": "Drop LegacyFlag directly without governance timelock.",
+        "idempotent": true,
+        "governanceGated": false
+      }
+    ]
+  }
+}

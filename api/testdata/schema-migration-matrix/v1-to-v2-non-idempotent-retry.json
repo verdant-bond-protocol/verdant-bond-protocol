@@ -1,0 +1,40 @@
+{
+  "baseline": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" },
+      "HolderBalance(1, addr)": { "constructor": "HolderBalance", "xdr_hex": "0001ccdd" }
+    }
+  },
+  "baselineVersion": 1,
+  "candidate": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" },
+      "HolderBalanceV2(1, addr)": { "constructor": "HolderBalanceV2", "xdr_hex": "0002ccdd" }
+    }
+  },
+  "candidateVersions": {
+    "bond-issuer": 2
+  },
+  "suiteVersion": 2,
+  "plan": {
+    "fromVersion": 1,
+    "toVersion": 2,
+    "status": "ready",
+    "baseline": "storage_keys.v1.json",
+    "description": "Unsafe non-idempotent and non-resumable keyed rewrite.",
+    "rollback": "Restore pre-migration snapshot.",
+    "steps": [
+      {
+        "contract": "bond-issuer",
+        "key": "HolderBalance(1, addr)",
+        "action": "rewrite",
+        "to": "HolderBalanceV2(1, addr)",
+        "description": "Single-pass non-idempotent rewrite without cursor.",
+        "idempotent": false,
+        "resumable": false,
+        "governanceGated": true,
+        "migrationWindow": true
+      }
+    ]
+  }
+}

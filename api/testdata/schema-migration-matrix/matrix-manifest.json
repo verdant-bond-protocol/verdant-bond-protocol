@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "description": "Schema migration compatibility matrix and fixtures (#651) covering normal, failure, retry, and authorization paths.",
+  "entries": [
+    {
+      "id": "v1-to-v1-additive",
+      "category": "normal",
+      "fromVersion": 1,
+      "toVersion": 1,
+      "transition": "additive-minor",
+      "description": "Additive new storage key in bond-issuer without version bump or migration plan.",
+      "fixtureFile": "v1-to-v1-additive.json",
+      "expectedCompatible": true,
+      "expectedViolationCodes": [],
+      "retrySafe": true,
+      "requiresGovernanceAuth": false,
+      "rollbackStrategy": "No-op; new key is unused by v1 readers and can be ignored on downgrade."
+    },
+    {
+      "id": "v1-to-v2-breaking-planned",
+      "category": "normal",
+      "fromVersion": 1,
+      "toVersion": 2,
+      "transition": "breaking-major-planned",
+      "description": "Breaking rewrite of HolderBalance with ready, idempotent, resumable, governance-gated plan inside a migration window.",
+      "fixtureFile": "v1-to-v2-breaking-planned.json",
+      "expectedCompatible": true,
+      "expectedViolationCodes": [],
+      "retrySafe": true,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Restore pre-migration snapshot or run reverse rewrite within migration window before finalizing."
+    },
+    {
+      "id": "v1-to-v2-breaking-unplanned",
+      "category": "failure",
+      "fromVersion": 1,
+      "toVersion": 2,
+      "transition": "breaking-unplanned",
+      "description": "Breaking storage key removal without a migration plan or version bump.",
+      "fixtureFile": "v1-to-v2-breaking-unplanned.json",
+      "expectedCompatible": false,
+      "expectedViolationCodes": [
+        "BREAKING_CHANGE_WITHOUT_VERSION_BUMP",
+        "UNPLANNED_BREAKING_CHANGE"
+      ],
+      "retrySafe": false,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Block release at gate; no state mutated."
+    },
+    {
+      "id": "v1-to-v3-version-skip",
+      "category": "failure",
+      "fromVersion": 1,
+      "toVersion": 3,
+      "transition": "version-skip",
+      "description": "Contract bumps SCHEMA_VERSION directly from v1 to v3, skipping v2.",
+      "fixtureFile": "v1-to-v3-version-skip.json",
+      "expectedCompatible": false,
+      "expectedViolationCodes": [
+        "VERSION_SKIP",
+        "UNPLANNED_BREAKING_CHANGE"
+      ],
+      "retrySafe": false,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Reject deployment; require sequential v1->v2 then v2->v3 migrations."
+    },
+    {
+      "id": "v2-to-v1-version-regression",
+      "category": "failure",
+      "fromVersion": 2,
+      "toVersion": 1,
+      "transition": "version-regression",
+      "description": "Candidate contract regresses SCHEMA_VERSION below frozen v2 baseline.",
+      "fixtureFile": "v2-to-v1-version-regression.json",
+      "expectedCompatible": false,
+      "expectedViolationCodes": [
+        "VERSION_REGRESSION"
+      ],
+      "retrySafe": false,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Use forward-fix migration or snapshot restore; never deploy lower SCHEMA_VERSION over live v2 state."
+    },
+    {
+      "id": "v1-to-v2-inflight-retired",
+      "category": "failure",
+      "fromVersion": 1,
+      "toVersion": 2,
+      "transition": "inflight-state-retired",
+      "description": "Migration plan attempts to retire in-flight investor state (HolderBalance) instead of rewriting it.",
+      "fixtureFile": "v1-to-v2-inflight-retired.json",
+      "expectedCompatible": false,
+      "expectedViolationCodes": [
+        "IN_FLIGHT_STATE_RETIRED"
+      ],
+      "retrySafe": false,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Reject plan; rewrite in-flight state inside begin_migration/finalize_migration window."
+    },
+    {
+      "id": "v1-to-v2-non-idempotent-retry",
+      "category": "retry",
+      "fromVersion": 1,
+      "toVersion": 2,
+      "transition": "non-idempotent-or-non-resumable",
+      "description": "Keyed rewrite step marked non-idempotent and non-resumable, making partial-failure retries unsafe.",
+      "fixtureFile": "v1-to-v2-non-idempotent-retry.json",
+      "expectedCompatible": false,
+      "expectedViolationCodes": [
+        "NON_IDEMPOTENT_STEP",
+        "NON_RESUMABLE_STEP"
+      ],
+      "retrySafe": false,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Halt before apply; make step idempotent with persisted cursor batching before retrying."
+    },
+    {
+      "id": "v1-to-v2-ungated-auth",
+      "category": "authorization",
+      "fromVersion": 1,
+      "toVersion": 2,
+      "transition": "ungated-governance-step",
+      "description": "Migration step omits governance timelock authorization (governanceGated: false).",
+      "fixtureFile": "v1-to-v2-ungated-auth.json",
+      "expectedCompatible": false,
+      "expectedViolationCodes": [
+        "UNGATED_STEP"
+      ],
+      "retrySafe": true,
+      "requiresGovernanceAuth": true,
+      "rollbackStrategy": "Reject unauthorized plan; require governance timelock proposal before execution."
+    }
+  ]
+}
