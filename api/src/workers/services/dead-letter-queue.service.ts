@@ -1,6 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { TelemetryService } from '../../common/services/telemetry.service';
 import {
+  DeadLetterActor,
+  DeadLetterBatchInspectFilter,
+  DeadLetterDryRunItem,
   DeadLetterEntry,
   DeadLetterInspectionResult,
   DeadLetterPageOptions,
@@ -81,6 +84,7 @@ export class DeadLetterQueueService {
       correlationId: entry.correlationId,
       status,
       analysis,
+      redactedPayload: this.redactSensitivePayload(entry.payload),
     };
 
     entry.inspectedAt = new Date();
@@ -133,18 +137,121 @@ export class DeadLetterQueueService {
   }
 
   /**
+   * Look up and inspect a dead-letter entry by jobId with payload redaction.
+   */
+  async inspectByJobId(
+    jobId: string,
+    actor?: DeadLetterActor,
+  ): Promise<DeadLetterInspectionResult> {
+    if (actor) this.assertCanInspect(actor);
+    const entry = this.findByJobId(jobId);
+    if (!entry) {
+      throw new NotFoundException(`Dead-letter entry for job ${jobId} not found`);
+    }
+    return this.inspectEntry(entry);
+  }
+
+  /**
+   * Get a single entry view with sensitive payload fields redacted.
+   */
+  getEntryByJobId(jobId: string, actor?: DeadLetterActor): DeadLetterEntry {
+    if (actor) this.assertCanInspect(actor);
+    const entry = this.findByJobId(jobId);
+    if (!entry) {
+      throw new NotFoundException(`Dead-letter entry for job ${jobId} not found`);
+    }
+    return {
+      ...entry,
+      payload: this.redactSensitivePayload(entry.payload),
+    };
+  }
+
+  /**
+   * Batch-inspect matching dead-letter entries up to a bounded limit.
+   */
+  async batchInspect(
+    filter: DeadLetterBatchInspectFilter,
+    actor?: DeadLetterActor,
+  ): Promise<{ inspected: number; results: DeadLetterInspectionResult[] }> {
+    if (actor) this.assertCanInspect(actor);
+    const page = await this.listDeadLetters({
+      offset: 0,
+      limit: Math.min(Math.max(1, filter.limit ?? 50), 200),
+      jobType: filter.jobType,
+      correlationId: filter.correlationId,
+      status: filter.status,
+    });
+    const results: DeadLetterInspectionResult[] = [];
+    for (const entry of page.items) {
+      results.push(await this.inspectEntry(entry));
+    }
+    return { inspected: results.length, results };
+  }
+
+  /**
+   * Dry-run evaluation of which dead-letter entries are safe to retry.
+   */
+  async dryRunRetry(
+    request: DeadLetterRetryRequest,
+    actor?: DeadLetterActor,
+  ): Promise<DeadLetterDryRunItem[]> {
+    if (actor) this.assertCanInspect(actor);
+    const items: DeadLetterDryRunItem[] = [];
+    for (const jobId of request.jobIds) {
+      const entry = this.findByJobId(jobId);
+      if (!entry) {
+        items.push({
+          jobId,
+          eligible: false,
+          decision: 'NOT_FOUND',
+          reason: 'Entry not found in dead-letter queue',
+        });
+        continue;
+      }
+      const errorType = this.classifyError(entry.error, entry.errorStack);
+      const isTransient = this.isTransientError(errorType);
+      const isIdempotent = await this.checkIdempotency(entry);
+      if (entry.retryDecision === 'REMEDIATED' && !request.force) {
+        items.push({
+          jobId,
+          eligible: false,
+          decision: 'REMEDIATED',
+          reason: 'Entry already remediated; pass force=true to replay again',
+          errorType,
+          isTransient,
+          isIdempotent,
+        });
+        continue;
+      }
+      const eligible = Boolean(request.force) || entry.retryDecision === 'SAFE_TO_RETRY';
+      items.push({
+        jobId,
+        eligible,
+        decision: entry.retryDecision ?? 'PENDING',
+        reason: eligible
+          ? 'Eligible for safe retry'
+          : `Unsafe to retry (decision: ${entry.retryDecision})`,
+        errorType,
+        isTransient,
+        isIdempotent,
+      });
+    }
+    return items;
+  }
+
+  /**
    * Retry one or more dead-letter entries, optionally with remediation.
    */
   async retryEntries(
     request: DeadLetterRetryRequest,
+    actor?: DeadLetterActor,
   ): Promise<DeadLetterRetryResult[]> {
+    if (actor) this.assertCanRetry(actor);
     const results: DeadLetterRetryResult[] = [];
 
     for (const jobId of request.jobIds) {
       try {
-        const entry = Array.from(this.deadLetterEntries.values()).find(
-          (e) => e.jobId === jobId,
-        );
+        const entry = this.findByJobId(jobId);
 
         if (!entry) {
           results.push({
@@ -156,12 +263,32 @@ export class DeadLetterQueueService {
           continue;
         }
 
+        if (entry.retryDecision === 'REMEDIATED' && !request.force) {
+          results.push({
+            jobId,
+            retriedAt: new Date(),
+            status: 'REJECTED',
+            reason: 'Entry already remediated; pass force=true to replay again',
+          });
+          continue;
+        }
+
         if (!request.force && entry.retryDecision !== 'SAFE_TO_RETRY') {
           results.push({
             jobId,
             retriedAt: new Date(),
             status: 'REJECTED',
             reason: `Unsafe to retry (decision: ${entry.retryDecision})`,
+          });
+          continue;
+        }
+
+        if (request.dryRun) {
+          results.push({
+            jobId,
+            retriedAt: new Date(),
+            status: 'QUEUED',
+            reason: 'Dry run: eligible for retry',
           });
           continue;
         }
@@ -177,10 +304,14 @@ export class DeadLetterQueueService {
           idempotencyKey: entry.jobId,
         });
 
+        entry.retryDecision = 'REMEDIATED';
         entry.remediationApplied = {
-          type: 'RETRY',
+          type: request.force ? 'FORCED_RETRY' : 'RETRY',
           appliedAt: new Date(),
-          details: request.remediationDetails || {},
+          details: {
+            ...(request.remediationDetails || {}),
+            ...(actor ? { actor: actor.id } : {}),
+          },
         };
 
         results.push({
@@ -206,6 +337,25 @@ export class DeadLetterQueueService {
     }
 
     return results;
+  }
+
+  getStats(): {
+    totalDeadLetters: number;
+    byDecision: Record<string, number>;
+    byJobType: Record<string, number>;
+  } {
+    const byDecision: Record<string, number> = {};
+    const byJobType: Record<string, number> = {};
+    for (const entry of this.deadLetterEntries.values()) {
+      const decision = entry.retryDecision ?? 'PENDING';
+      byDecision[decision] = (byDecision[decision] || 0) + 1;
+      byJobType[entry.jobType] = (byJobType[entry.jobType] || 0) + 1;
+    }
+    return {
+      totalDeadLetters: this.deadLetterEntries.size,
+      byDecision,
+      byJobType,
+    };
   }
 
   private classifyError(error: string, stack?: string): string {
@@ -282,6 +432,46 @@ export class DeadLetterQueueService {
     }
 
     return recommendations;
+  }
+
+  private findByJobId(jobId: string): DeadLetterEntry | undefined {
+    return Array.from(this.deadLetterEntries.values()).find((e) => e.jobId === jobId);
+  }
+
+  private redactSensitivePayload(payload: Record<string, any>): Record<string, any> {
+    const redacted: Record<string, any> = {};
+    for (const [k, v] of Object.entries(payload ?? {})) {
+      if (k !== 'idempotencyKey' && /secret|token|password|apiKey|privateKey|seed|credential/i.test(k)) {
+        redacted[k] = '[REDACTED]';
+      } else {
+        redacted[k] = v;
+      }
+    }
+    return redacted;
+  }
+
+  private assertCanInspect(actor: DeadLetterActor): void {
+    const roles = actor?.roles ?? [];
+    const perms = actor?.permissions ?? [];
+    const allowed =
+      Boolean(actor?.id) &&
+      (roles.some((r) => r.toUpperCase() === 'ADMIN') ||
+        perms.includes('ops:read') ||
+        perms.includes('ops:repair'));
+    if (!allowed) {
+      throw new ForbiddenException('Dead-letter inspection requires ADMIN, ops:read, or ops:repair');
+    }
+  }
+
+  private assertCanRetry(actor: DeadLetterActor): void {
+    const roles = actor?.roles ?? [];
+    const perms = actor?.permissions ?? [];
+    const allowed =
+      Boolean(actor?.id) &&
+      (roles.some((r) => r.toUpperCase() === 'ADMIN') || perms.includes('ops:repair'));
+    if (!allowed) {
+      throw new ForbiddenException('Dead-letter retry requires ADMIN role or ops:repair permission');
+    }
   }
 
   private determineInspectionStatus(
