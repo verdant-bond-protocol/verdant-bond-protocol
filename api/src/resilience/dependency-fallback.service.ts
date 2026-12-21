@@ -14,7 +14,7 @@ export class DependencyFallbackService {
   private readonly circuitBreakers = new Map<DependencyType, CircuitBreakerState>();
   private readonly healthChecks = new Map<DependencyType, DependencyHealthCheck>();
   private readonly fallbackConfigs = new Map<DependencyType, DependencyFallbackConfig>();
-  private readonly cachedResponses = new Map<string, { data: any; timestamp: Date }>();
+  private readonly cachedResponses = new Map<string, { data: any; timestamp: Date; expiresAt: Date }>();
 
   constructor(private readonly telemetry: TelemetryService) {
     this.initializeConfigs();
@@ -97,10 +97,12 @@ export class DependencyFallbackService {
   /**
    * Cache a response for use as fallback data.
    */
-  cacheResponse(key: string, data: any, _ttl?: number): void {
+  cacheResponse(key: string, data: any, ttl: number): void {
+    const now = Date.now();
     this.cachedResponses.set(key, {
       data,
-      timestamp: new Date(),
+      timestamp: new Date(now),
+      expiresAt: new Date(now + Math.max(0, ttl) * 1000),
     });
   }
 
@@ -113,7 +115,13 @@ export class DependencyFallbackService {
       return null;
     }
 
-    const age = (Date.now() - cached.timestamp.getTime()) / 1000;
+    const now = Date.now();
+    if (now > cached.expiresAt.getTime()) {
+      this.cachedResponses.delete(key);
+      return null;
+    }
+
+    const age = (now - cached.timestamp.getTime()) / 1000;
     if (maxAgeSeconds !== undefined && age >= maxAgeSeconds) {
       this.cachedResponses.delete(key);
       return null;
