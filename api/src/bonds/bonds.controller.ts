@@ -73,6 +73,7 @@ export class BondsController {
     @Optional() private readonly archivalService?: MaturedBondArchivalService,
     @Optional() private readonly cancellationService?: SubscriptionCancellationService,
     @Optional() private readonly preDistributionAlerts?: PreDistributionReserveAlertService,
+    @Optional() private readonly distributionBudget?: HolderDistributionBudgetService,
   ) {}
 
   @Post()

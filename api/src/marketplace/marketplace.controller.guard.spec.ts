@@ -62,11 +62,12 @@ describe('MarketplaceController authorization (wallet-header model)', () => {
 
     it('POST /marketplace/buy uses the header buyer address', async () => {
       mockDexService.buyBondTokens.mockResolvedValue({ id: 'order' } as any);
+      const now = Date.now();
       await request(app.getHttpServer())
         .post('/marketplace/buy')
         .set('x-test-role', 'anon' as TestRole)
         .set('x-wallet-address', 'G_BUYER')
-        .send({ orderId: 1, amount: 5 })
+        .send({ orderId: 1, amount: 5, maxPrice: 100, signedAt: now, expiresAt: now + 60_000 })
         .expect(200);
       expect(dexService.buyBondTokens).toHaveBeenCalledWith(expect.anything(), 'G_BUYER');
     });
