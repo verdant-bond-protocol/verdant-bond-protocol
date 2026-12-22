@@ -112,6 +112,7 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: BondsController, method: 'claimCredits', httpMethod: 'POST', path: 'bonds/:id/claim', guards: [JwtAuthGuard, KycGuard], role: 'authenticated', mutation: true },
   { controller: BondsController, method: 'getUndistributedTotal', httpMethod: 'GET', path: 'bonds/:id/undistributed', guards: [], role: 'public', mutation: false },
   { controller: BondsController, method: 'previewSubscribe', httpMethod: 'GET', path: 'bonds/:id/preview-subscribe', guards: [], role: 'public', mutation: false },
+  { controller: BondsController, method: 'getMaturityPreview', httpMethod: 'GET', path: 'bonds/:id/maturity-preview', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: BondsController, method: 'getClaimableCredits', httpMethod: 'GET', path: 'bonds/:id/claimable-credits', guards: [], role: 'public', mutation: false },
   { controller: BondsController, method: 'sweepUndistributed', httpMethod: 'POST', path: 'bonds/:id/sweep-undistributed', guards: [JwtAuthGuard, PermissionsGuard, IntentGuard], role: 'permissioned', permissions: [Permission.SWEEP_UNDISTRIBUTED], mutation: true },
   { controller: BondsController, method: 'transfer', httpMethod: 'POST', path: 'bonds/:id/transfer', guards: [JwtAuthGuard, KycGuard], role: 'authenticated', mutation: true },
