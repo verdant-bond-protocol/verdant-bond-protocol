@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Inject,
@@ -34,6 +35,7 @@ import { FeatureFlagsService, FeatureFlag } from '../config/feature-flags.servic
 import { normalizeQuoteAssetSymbol } from './quote-assets';
 import { HolderIndexService } from '../bonds/holder-index.service';
 import { PriceImpactService } from './price-impact.service';
+import { OrderStateService, VersionedOrderState } from './order-state.service';
 
 const DEX_ERROR_CODE = {
   NotInitialized: 1,
@@ -61,6 +63,7 @@ export class DexService {
     private readonly holderIndexService: HolderIndexService,
     private readonly featureFlagsService: FeatureFlagsService,
     @Optional() @Inject(forwardRef(() => PriceImpactService)) private readonly priceImpactService?: PriceImpactService,
+    @Optional() private readonly orderStateService?: OrderStateService,
   ) {}
 
   async listOrders(
@@ -75,7 +78,13 @@ export class DexService {
       ? `orders:${bondId || 'all'}:${status || 'all'}:c:${cursorValue}:${limit}`
       : `orders:${bondId || 'all'}:${status || 'all'}:${page}:${limit}`;
     const cached = await this.redis.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    if (cached) {
+      const parsed = JSON.parse(cached) as PaginatedResponse<OrderResponse>;
+      const refreshedData = parsed.data
+        .map((order) => this.refreshCachedOrderStatus(order))
+        .filter((order) => !status || order.status === status);
+      return { ...parsed, data: refreshedData };
+    }
 
     const total = await this.getOrderCount();
     const matchingOrders: OrderResponse[] = [];
@@ -126,6 +135,9 @@ export class DexService {
     if (!this.featureFlagsService.isEnabled(FeatureFlag.ENABLE_SECONDARY_MARKET)) {
       throw new HttpException('Secondary market trading is currently disabled', HttpStatus.SERVICE_UNAVAILABLE);
     }
+    if (dto.expiresAfterSeconds !== undefined && dto.expiresAfterSeconds <= 0) {
+      throw new BadRequestException('expiresAfterSeconds must be a positive duration');
+    }
     const adminSecret = this.getAdminSecret();
 
     const { result, transactionHash } = await this.contractService.invokeContractMethod(
@@ -147,7 +159,16 @@ export class DexService {
     await this.redis.delPattern(`orders:*`);
     await this.redis.del(`order:${orderId}`);
     await this.redis.del(`portfolio:${sellerAddress}`).catch(() => undefined);
-    return { ...(await this.getOrder(orderId)), transactionHash };
+    const createdOrder = await this.getOrder(orderId);
+    if (this.orderStateService) {
+      await this.orderStateService.syncOrderSnapshot(orderId, {
+        expiresAt: Date.parse(createdOrder.expiresAt),
+        seller: createdOrder.seller,
+        pricePerToken: createdOrder.pricePerToken,
+        status: createdOrder.status,
+      });
+    }
+    return { ...createdOrder, transactionHash };
   }
 
   /**
@@ -164,6 +185,19 @@ export class DexService {
     }
     const order = await this.fetchOrderFromLedger(dto.orderId);
     this.assertOrderIsActionable(order);
+    if (dto.expectedExpiresAt !== undefined && dto.expectedExpiresAt !== order.expiresAt) {
+      throw new ConflictException(
+        `Stale order state: expiry changed from ${dto.expectedExpiresAt} to ${order.expiresAt}. Refresh and retry.`,
+      );
+    }
+    if (
+      dto.expectedPricePerToken !== undefined &&
+      String(dto.expectedPricePerToken) !== order.pricePerToken
+    ) {
+      throw new ConflictException(
+        `Stale order state: price changed from ${dto.expectedPricePerToken} to ${order.pricePerToken}. Refresh and retry.`,
+      );
+    }
     if (BigInt(dto.amount) > BigInt(order.amount)) {
       throw new ConflictException(
         `Stale quote: requested ${dto.amount} tokens but only ${order.amount} remain. Refresh and review the updated quote.`,
@@ -172,6 +206,22 @@ export class DexService {
     if (BigInt(dto.maxPrice) < BigInt(order.pricePerToken)) {
       throw new ConflictException(
         `Stale price: current price ${order.pricePerToken} exceeds your maximum ${dto.maxPrice}. Refresh and approve a new maximum.`,
+      );
+    }
+    let stateBeforeSettlement: VersionedOrderState | undefined;
+    if (this.orderStateService) {
+      await this.orderStateService.syncOrderSnapshot(dto.orderId, {
+        expiresAt: Date.parse(order.expiresAt),
+        seller: order.seller,
+        pricePerToken: order.pricePerToken,
+      });
+      stateBeforeSettlement = await this.orderStateService.validateFreshState(dto.orderId, {
+        expectedVersion: dto.expectedVersion,
+        expectedPricePerToken: dto.expectedPricePerToken,
+      });
+    } else if (dto.expectedVersion !== undefined && dto.expectedVersion !== 0) {
+      throw new ConflictException(
+        `Stale order state for order ${dto.orderId}: expected version ${dto.expectedVersion} cannot be verified without state tracking.`,
       );
     }
     const proceeds = BigInt(order.pricePerToken) * BigInt(dto.amount);
@@ -200,6 +250,18 @@ export class DexService {
 
     const adminSecret = this.getAdminSecret();
 
+    let pendingTransition: VersionedOrderState | undefined;
+    if (this.orderStateService && stateBeforeSettlement) {
+      const remainingAfter = BigInt(order.amount) - BigInt(dto.amount);
+      const nextStatus = remainingAfter === 0n ? OrderStatus.Filled : OrderStatus.PartiallyFilled;
+      pendingTransition = await this.orderStateService.transitionState(
+        dto.orderId,
+        stateBeforeSettlement.version,
+        nextStatus,
+        String(dto.amount),
+      );
+    }
+
     let transactionHash: string | undefined;
     try {
       ({ transactionHash } = await this.contractService.invokeContractMethod(
@@ -213,7 +275,15 @@ export class DexService {
         buyerAddress,
       ));
     } catch (error) {
-      throw this.mapDexError(error);
+      const mapped = this.mapDexError(error);
+      if (this.orderStateService && pendingTransition) {
+        if (mapped instanceof ConflictException) {
+          await this.reconcileFailedOrderState(dto.orderId).catch(() => undefined);
+        } else {
+          await this.orderStateService.rollbackAfterSettlementFailure(dto.orderId).catch(() => undefined);
+        }
+      }
+      throw mapped;
     }
 
     await this.holderIndexService.recordTransfer(order.bondId, order.seller, buyerAddress);
@@ -235,7 +305,11 @@ export class DexService {
    * a clean, typed error instead of a raw, unmapped exception.
    */
   async cancelOrder(orderId: number, callerAddress: string): Promise<void> {
+    if (!callerAddress) {
+      throw new BadRequestException('Caller wallet address is required to cancel an order');
+    }
     const order = await this.fetchOrderFromLedger(orderId);
+    this.assertCancelAuthorized(order, callerAddress);
     this.assertOrderIsActionable(order);
 
     const adminSecret = this.getAdminSecret();
@@ -253,6 +327,9 @@ export class DexService {
       throw this.mapDexError(error);
     }
 
+    if (this.orderStateService) {
+      await this.orderStateService.clearOnCancellation(orderId);
+    }
     await this.redis.invalidateTag('orders');
     await this.redis.invalidateTag('prices');
     await this.redis.delPattern(`orders:*`);
@@ -260,10 +337,79 @@ export class DexService {
     await this.redis.del(`portfolio:${callerAddress}`).catch(() => undefined);
   }
 
+  /**
+   * Explicitly expires an order whose `expiresAt` timestamp has elapsed (#609).
+   * Authorized for the order seller or the protocol admin. Idempotent on retry.
+   */
+  async expireOrder(orderId: number, callerAddress: string): Promise<OrderResponse> {
+    if (!callerAddress) {
+      throw new BadRequestException('Caller wallet address is required to expire an order');
+    }
+    const order = await this.fetchOrderFromLedger(orderId);
+    this.assertCancelAuthorized(order, callerAddress);
+
+    if (order.status === OrderStatus.Filled || order.status === OrderStatus.Cancelled) {
+      throw new ConflictException(
+        `Order ${orderId} is already ${order.status} and cannot be expired.`,
+      );
+    }
+
+    const expiresAtMs = Date.parse(order.expiresAt);
+    if (order.status !== OrderStatus.Expired && Date.now() < expiresAtMs) {
+      throw new BadRequestException(
+        `Order ${orderId} has not expired yet (expiresAt: ${order.expiresAt}).`,
+      );
+    }
+
+    if (this.orderStateService) {
+      await this.orderStateService.syncOrderSnapshot(orderId, {
+        expiresAt: expiresAtMs,
+        seller: order.seller,
+        pricePerToken: order.pricePerToken,
+      });
+      await this.orderStateService.expireOrder(orderId, callerAddress);
+    }
+
+    await this.redis.invalidateTag('orders');
+    await this.redis.invalidateTag('prices');
+    await this.redis.delPattern(`orders:*`);
+    await this.redis.del(`order:${orderId}`);
+
+    return { ...order, status: OrderStatus.Expired };
+  }
+
+  async getOrderState(orderId: number): Promise<VersionedOrderState> {
+    const order = await this.fetchOrderFromLedger(orderId);
+    if (!this.orderStateService) {
+      return {
+        orderId,
+        version: 0,
+        status: order.status,
+        filledAmount: '0',
+        lastModified: Date.now(),
+        expiresAt: Date.parse(order.expiresAt),
+        seller: order.seller,
+        pricePerToken: order.pricePerToken,
+      };
+    }
+    const synced = await this.orderStateService.syncOrderSnapshot(orderId, {
+      expiresAt: Date.parse(order.expiresAt),
+      seller: order.seller,
+      pricePerToken: order.pricePerToken,
+      status: order.status === OrderStatus.Expired ? OrderStatus.Expired : undefined,
+    });
+    return {
+      ...synced,
+      status: this.orderStateService.effectiveStatus(synced),
+    };
+  }
+
   async getOrder(orderId: number): Promise<OrderResponse> {
     const cacheKey = `order:${orderId}`;
     const cached = await this.redis.get(cacheKey);
-    if (cached) return JSON.parse(cached);
+    if (cached) {
+      return this.refreshCachedOrderStatus(JSON.parse(cached) as OrderResponse);
+    }
 
     const order = await this.fetchOrderFromLedger(orderId);
 
@@ -286,10 +432,62 @@ export class DexService {
    * message identifying its actual state (#91).
    */
   private assertOrderIsActionable(order: OrderResponse): void {
+    if (order.status === OrderStatus.Expired) {
+      throw new ConflictException(
+        `Order ${order.id} expired at ${order.expiresAt} and is no longer actionable.`,
+      );
+    }
     if (order.status !== OrderStatus.Open && order.status !== OrderStatus.PartiallyFilled) {
       throw new ConflictException(
         `Order ${order.id} is no longer available (status: ${order.status}). Refresh to see the latest order list.`,
       );
+    }
+  }
+
+  private assertCancelAuthorized(order: OrderResponse, callerAddress: string): void {
+    if (callerAddress === order.seller) {
+      return;
+    }
+    const adminAddress = this.getAdminAddressSafe();
+    if (adminAddress && callerAddress === adminAddress) {
+      return;
+    }
+    throw new ForbiddenException(
+      `Wallet ${callerAddress} is not authorized to mutate order ${order.id}`,
+    );
+  }
+
+  private getAdminAddressSafe(): string | null {
+    try {
+      const secret = this.getAdminSecret();
+      return this.stellarService.getKeypairFromSecret(secret).publicKey();
+    } catch {
+      return process.env.STELLAR_PUBLIC_KEY ?? null;
+    }
+  }
+
+  private refreshCachedOrderStatus(order: OrderResponse): OrderResponse {
+    if (!order.expiresAt) {
+      return order;
+    }
+    const expiresAtSeconds = Math.floor(Date.parse(order.expiresAt) / 1000);
+    if (!Number.isFinite(expiresAtSeconds)) {
+      return order;
+    }
+    const effective = this.deriveEffectiveStatus(order.status, expiresAtSeconds);
+    return effective === order.status ? order : { ...order, status: effective };
+  }
+
+  private async reconcileFailedOrderState(orderId: number): Promise<void> {
+    if (!this.orderStateService) return;
+    const latest = await this.fetchOrderFromLedger(orderId);
+    if (latest.status === OrderStatus.Expired) {
+      await this.orderStateService.syncOrderSnapshot(orderId, {
+        expiresAt: Date.parse(latest.expiresAt),
+      });
+      await this.orderStateService.expireOrder(orderId, 'system:dex-reconcile');
+    } else if (latest.status === OrderStatus.Filled) {
+      await this.orderStateService.markSettled(orderId);
     }
   }
 

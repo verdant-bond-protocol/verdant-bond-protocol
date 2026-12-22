@@ -4,6 +4,7 @@ import {
   HttpCode, HttpStatus, ParseIntPipe, UseGuards, NotFoundException, BadRequestException, ForbiddenException,
 } from '@nestjs/common';
 import { DexService } from './dex.service';
+import { VersionedOrderState } from './order-state.service';
 import { LiquidityService } from './liquidity.service';
 import { PriceImpactService } from './price-impact.service';
 import { StellarService } from '../stellar/stellar.service';
@@ -150,6 +151,25 @@ export class MarketplaceController {
     @Param('id', ParseIntPipe) id: number,
   ): Promise<OrderResponse> {
     return this.dexService.getOrder(id);
+  }
+
+  @Get('orders/:id/state')
+  async getOrderState(
+    @Param('id', ParseIntPipe) id: number,
+  ): Promise<VersionedOrderState> {
+    return this.dexService.getOrderState(id);
+  }
+
+  @Post('orders/:id/expire')
+  @Idempotent()
+  @RateLimit({ type: 'mutation' })
+  @HttpCode(HttpStatus.OK)
+  async expireOrder(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+  ): Promise<OrderResponse> {
+    const callerAddress = req.headers['x-wallet-address'] as string;
+    return this.dexService.expireOrder(id, callerAddress);
   }
 
   @Get('prices')

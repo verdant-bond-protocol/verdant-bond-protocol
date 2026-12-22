@@ -11,6 +11,7 @@ import { IpfsDocumentCacheService } from './ipfs-document-cache.service';
 import { IpfsAvailabilityService } from './ipfs-availability.service';
 import { MethodologyVersioningService } from './methodology-versioning.service';
 import { MethodologyVersioningController } from './methodology-versioning.controller';
+import { CertificationHashVerifierService } from './certification-hash-verifier.service';
 
 @Module({
   imports: [ScheduleModule.forRoot()],
@@ -23,6 +24,7 @@ import { MethodologyVersioningController } from './methodology-versioning.contro
     IpfsDocumentCacheService,
     IpfsAvailabilityService,
     MethodologyVersioningService,
+    CertificationHashVerifierService,
     {
       provide: IpfsUploadPolicy,
       useFactory: () => new IpfsUploadPolicy(),
@@ -36,6 +38,7 @@ import { MethodologyVersioningController } from './methodology-versioning.contro
     IpfsDocumentCacheService,
     IpfsAvailabilityService,
     MethodologyVersioningService,
+    CertificationHashVerifierService,
   ],
 })
 export class ProjectsModule {}

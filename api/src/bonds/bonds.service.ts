@@ -50,6 +50,7 @@ import {
 import { toBigIntString } from '../common/utils';
 import { ConfigService } from '../config/config.service';
 import { OracleService } from '../oracle/oracle.service';
+import { CertificationHashVerifierService } from '../projects/certification-hash-verifier.service';
 import { ReportStatus } from '../oracle/interfaces/oracle.interface';
 import { HolderDistributionBudgetService } from './holder-distribution-budget.service';
 
@@ -82,13 +83,33 @@ export class BondsService {
     @Optional() private readonly complianceAttestation?: ComplianceAttestationService,
     @Optional() private readonly complianceRulesEngine?: ComplianceRulesEngine,
     @Optional() private readonly complianceSnapshots?: ComplianceSnapshotService,
-    @Optional() private readonly distributionBudget?: HolderDistributionBudgetService,
+    @Optional() private readonly certificationVerifier?: CertificationHashVerifierService,
   ) {}
 
-  async create(dto: CreateBondDto): Promise<BondResponse> {
+  async create(dto: CreateBondDto, actorAddress?: string): Promise<BondResponse> {
     const adminSecret = this.getAdminSecret();
     const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
 
+    const shouldVerifyCertification =
+      Boolean(dto.requireCertificationVerification) ||
+      dto.expectedCertificationHash !== undefined ||
+      dto.numericProjectId !== undefined;
+
+    if (shouldVerifyCertification) {
+      if (!this.certificationVerifier) {
+        throw new ServiceUnavailableException(
+          'Project certification hash verifier is unavailable; refusing bond issuance fail-closed',
+        );
+      }
+      await this.certificationVerifier.verifyBeforeIssuance({
+        numericProjectId: dto.numericProjectId,
+        projectHexId: dto.projectId,
+        expectedCertificationHash: dto.expectedCertificationHash,
+        expectedCertificationCid: dto.expectedCertificationCid,
+        actorAddress: actorAddress ?? adminAddress,
+        requireVerification: true,
+      });
+    }
 
     const nonce = await this.nonceService.next(this.configService.getBondIssuerAddress(), adminAddress);
 

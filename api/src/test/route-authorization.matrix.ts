@@ -95,6 +95,9 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: AuthController, method: 'getSecurityEventHistory', httpMethod: 'GET', path: 'auth/sessions/security-events/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: AuthController, method: 'profile', httpMethod: 'GET', path: 'auth/profile', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: AuthController, method: 'getKyc', httpMethod: 'GET', path: 'auth/kyc/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
+  { controller: AuthController, method: 'getKycHistory', httpMethod: 'GET', path: 'auth/kyc/:address/history', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
+  { controller: AuthController, method: 'verifyKycProvenance', httpMethod: 'GET', path: 'auth/kyc/:address/provenance', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
+  { controller: AuthController, method: 'recordKycDecision', httpMethod: 'POST', path: 'auth/kyc/:address/decisions', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
   { controller: AuthController, method: 'updateKyc', httpMethod: 'POST', path: 'auth/kyc/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
 
   // ---- Bonds ----
@@ -169,6 +172,7 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: ProjectsController, method: 'addCertification', httpMethod: 'POST', path: 'projects/:id/certifications', guards: [], role: 'public', mutation: true },
   { controller: ProjectsController, method: 'updateCertifications', httpMethod: 'PUT', path: 'projects/:id/certifications', guards: [], role: 'public', mutation: true },
   { controller: ProjectsController, method: 'certificationHistory', httpMethod: 'GET', path: 'projects/:id/certifications', guards: [], role: 'public', mutation: false },
+  { controller: ProjectsController, method: 'verifyCertificationHash', httpMethod: 'POST', path: 'projects/:id/certifications/verify', guards: [JwtAuthGuard, PermissionsGuard], role: 'permissioned', permissions: [Permission.APPROVE_PROJECT], mutation: true },
   { controller: ProjectsController, method: 'couponCertification', httpMethod: 'GET', path: 'projects/:id/coupon-certification', guards: [], role: 'public', mutation: false },
   { controller: ProjectsController, method: 'getDocument', httpMethod: 'GET', path: 'projects/:id/documents/:hash', guards: [], role: 'public', mutation: false },
   { controller: ProjectsController, method: 'flagDocumentAsAudit', httpMethod: 'POST', path: 'projects/:id/documents/:hash/flag-audit', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
@@ -199,6 +203,8 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: MarketplaceController, method: 'withdrawQuote', httpMethod: 'POST', path: 'marketplace/withdraw', guards: [], role: 'wallet-header', mutation: true },
   { controller: MarketplaceController, method: 'cancelOrder', httpMethod: 'DELETE', path: 'marketplace/orders/:id', guards: [], role: 'wallet-header', mutation: true },
   { controller: MarketplaceController, method: 'getOrder', httpMethod: 'GET', path: 'marketplace/orders/:id', guards: [], role: 'public', mutation: false },
+  { controller: MarketplaceController, method: 'getOrderState', httpMethod: 'GET', path: 'marketplace/orders/:id/state', guards: [], role: 'public', mutation: false },
+  { controller: MarketplaceController, method: 'expireOrder', httpMethod: 'POST', path: 'marketplace/orders/:id/expire', guards: [], role: 'wallet-header', mutation: true },
   { controller: MarketplaceController, method: 'getPriceFeed', httpMethod: 'GET', path: 'marketplace/prices', guards: [], role: 'public', mutation: false },
   { controller: MarketplaceController, method: 'getBestPrice', httpMethod: 'GET', path: 'marketplace/prices/:bondId/best', guards: [], role: 'public', mutation: false },
   { controller: MarketplaceController, method: 'calculateSlippage', httpMethod: 'GET', path: 'marketplace/prices/:bondId/slippage', guards: [], role: 'public', mutation: false },

@@ -1,4 +1,4 @@
-import { IsArray, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Min } from 'class-validator';
+import { IsArray, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Matches, Min } from 'class-validator';
 import { CertificationKind } from '../interfaces/project.interface';
 
 export class UpdateProjectCertificationsDto {
@@ -29,4 +29,13 @@ export class UpdateProjectCertificationsDto {
   @IsInt()
   @Min(0)
   expectedVersion?: number;
+
+  /**
+   * Optional SHA-256 content hash (64-char hex) for pre-issuance
+   * certification integrity verification (#611).
+   */
+  @IsOptional()
+  @IsString()
+  @Matches(/^[a-f0-9]{64}$/i, { message: 'contentHash must be a 64-character SHA-256 hex digest' })
+  contentHash?: string;
 }

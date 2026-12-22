@@ -1,4 +1,5 @@
-import { IsNumber, IsPositive, IsOptional, IsInt, Min, Max } from 'class-validator';
+import { IsNumber, IsPositive, IsOptional, IsInt, Min, Max, IsString } from 'class-validator';
+import { Transform } from 'class-transformer';
 
 export class BuyBondDto {
   @IsNumber()
@@ -28,12 +29,27 @@ export class BuyBondDto {
   @Max(10000)
   maxPriceImpactBps?: number;
 
-  /** Signed order timestamps in epoch ms (#772). Required for signed orders. */
+  /**
+   * Optional optimistic-concurrency version from `OrderStateService` (#609).
+   * When provided, any concurrent order mutation rejects the buy with 409.
+   */
+  @IsOptional()
   @IsInt()
-  @Min(1)
-  signedAt: number;
+  @Min(0)
+  expectedVersion?: number;
 
-  @IsInt()
-  @Min(1)
-  expiresAt: number;
+  /**
+   * Optional quote snapshot price for stale-state rejection (#609).
+   */
+  @IsOptional()
+  @Transform(({ value }) => (value !== undefined && value !== null ? String(value) : value))
+  @IsString()
+  expectedPricePerToken?: string;
+
+  /**
+   * Optional quote snapshot expiry timestamp (ISO string) for stale-state rejection (#609).
+   */
+  @IsOptional()
+  @IsString()
+  expectedExpiresAt?: string;
 }
