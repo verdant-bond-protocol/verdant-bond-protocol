@@ -1,8 +1,9 @@
 import {
   Controller, Get, Post, Put, Body, Param, Query, Req, UseGuards,
-  HttpCode, HttpStatus, ParseIntPipe,
+  HttpCode, HttpStatus, ParseIntPipe, Optional,
 } from '@nestjs/common';
 import { ProjectsService } from './projects.service';
+import { CertificationHashVerifierService } from './certification-hash-verifier.service';
 import { CreateProjectDto } from './dto/create-project.dto';
 import { UpdateProjectCertificationsDto } from './dto/update-certifications.dto';
 import { PaginationDto } from '../common/dto/pagination.dto';
@@ -10,6 +11,7 @@ import {
   ProjectResponse,
   ProjectProvenanceResponse,
   CertificationVersion,
+  CertificationHashVerificationResult,
   CouponCertification,
   UpdateCertificationsResponse,
 } from './interfaces/project.interface';
@@ -24,7 +26,10 @@ import { AuthenticatedRequest } from '../common/interfaces/authenticated-request
 
 @Controller('projects')
 export class ProjectsController {
-  constructor(private readonly projectsService: ProjectsService) {}
+  constructor(
+    private readonly projectsService: ProjectsService,
+    @Optional() private readonly certificationVerifier?: CertificationHashVerifierService,
+  ) {}
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
@@ -123,6 +128,27 @@ export class ProjectsController {
     @Param('id', ParseIntPipe) id: number,
   ): Promise<CertificationVersion[]> {
     return this.projectsService.getCertificationHistory(id);
+  }
+
+  @Post(':id/certifications/verify')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.APPROVE_PROJECT)
+  @HttpCode(HttpStatus.OK)
+  async verifyCertificationHash(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { expectedCertificationHash?: string; expectedCertificationCid?: string },
+    @Req() req: AuthenticatedRequest,
+  ): Promise<CertificationHashVerificationResult> {
+    if (!this.certificationVerifier) {
+      throw new Error('CertificationHashVerifierService is not configured');
+    }
+    return this.certificationVerifier.verifyBeforeIssuance({
+      numericProjectId: id,
+      expectedCertificationHash: body?.expectedCertificationHash,
+      expectedCertificationCid: body?.expectedCertificationCid,
+      actorAddress: req.user?.walletAddress,
+      requireVerification: true,
+    });
   }
 
   @Get(':id/coupon-certification')

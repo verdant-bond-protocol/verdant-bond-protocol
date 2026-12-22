@@ -75,7 +75,7 @@ describe('KeyboardNavigationService', () => {
 
     it('calls onEscape when Escape is pressed', () => {
       makeButton('A');
-      const onEscape = jest.fn();
+      const onEscape = jasmine.createSpy('onEscape');
       const cleanup = service.trapFocus(container, onEscape);
 
       container.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -168,7 +168,7 @@ describe('KeyboardNavigationService', () => {
       el.tabIndex = 0;
       container.appendChild(el);
 
-      const onSelect = jest.fn();
+      const onSelect = jasmine.createSpy('onSelect');
       const cleanup = service.enableArrowNavigation(container, '[role="tab"]', 'vertical', onSelect);
 
       el.focus();

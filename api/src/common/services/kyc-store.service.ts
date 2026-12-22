@@ -1,9 +1,11 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import {
   KycAuditEntry,
+  KycEvidenceReference,
+  KycProvenanceVerificationResult,
   KycRecord,
   KycStatus,
   KycStatusSource,
@@ -74,32 +76,62 @@ export class KycStoreService implements OnModuleInit {
     toStatus: KycStatus;
     source: KycStatusSource;
     actor?: string | null;
+    reviewerRole?: string | null;
     reason?: string | null;
     providerReference?: string | null;
+    evidenceRefs?: KycEvidenceReference[];
+    idempotencyKey?: string | null;
     expiresAt?: number | null;
   }): Promise<{ record: KycRecord; entry: KycAuditEntry; isNew: boolean }> {
+    const normalizedEvidence = this.normalizeAndValidateEvidence(input.evidenceRefs);
     const existing = this.records[input.address] ?? null;
     const now = Date.now();
+
+    if (input.idempotencyKey) {
+      const priorHistory = await this.listAudit(input.address, 500);
+      const duplicate = priorHistory.find(
+        (e) => e.idempotencyKey && e.idempotencyKey === input.idempotencyKey,
+      );
+      if (duplicate && existing) {
+        return { record: existing, entry: duplicate, isNew: false };
+      }
+    }
 
     if (
       existing &&
       existing.status === input.toStatus &&
-      (existing.expiresAt ?? null) === (input.expiresAt ?? null)
+      (existing.expiresAt ?? null) === (input.expiresAt ?? null) &&
+      normalizedEvidence.length === 0 &&
+      !input.idempotencyKey
     ) {
       return { record: existing, entry: {} as KycAuditEntry, isNew: false };
     }
 
-    const entry: KycAuditEntry = {
+    const priorAudit = await this.listAudit(input.address, 1000);
+    const lastChained = [...priorAudit].reverse().find((e) => typeof e.decisionHash === 'string');
+    const sequence = (priorAudit[priorAudit.length - 1]?.sequence ?? priorAudit.length) + 1;
+    const previousDecisionHash = lastChained?.decisionHash ?? null;
+
+    const entryBase: Omit<KycAuditEntry, 'decisionHash'> = {
       id: crypto.randomBytes(16).toString('hex'),
       address: input.address,
       fromStatus: existing?.status ?? KycStatus.PENDING,
       toStatus: input.toStatus,
       source: input.source,
       actor: input.actor ?? null,
+      ...(input.reviewerRole !== undefined ? { reviewerRole: input.reviewerRole } : {}),
       reason: input.reason ?? null,
       providerReference: input.providerReference ?? null,
+      ...(normalizedEvidence.length > 0 ? { evidenceRefs: normalizedEvidence } : {}),
+      sequence,
+      previousDecisionHash,
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       expiresAt: input.expiresAt ?? null,
       timestamp: now,
+    };
+    const entry: KycAuditEntry = {
+      ...entryBase,
+      decisionHash: this.computeDecisionHash(entryBase),
     };
 
     const record: KycRecord = existing
@@ -126,24 +158,119 @@ export class KycStoreService implements OnModuleInit {
         };
 
     this.records[input.address] = record;
-    await this.persist(record, entry);
+    await this.persist(record, entry, existing);
 
     return { record, entry, isNew: !existing };
+  }
+
+  async verifyDecisionChain(address: string): Promise<KycProvenanceVerificationResult> {
+    const entries = await this.listAudit(address, 5000);
+    const violations: string[] = [];
+    let expectedPrevHash: string | null = null;
+    let chainedDecisions = 0;
+    let latestDecisionHash: string | null = null;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry.decisionHash) {
+        continue;
+      }
+      chainedDecisions += 1;
+      if ((entry.previousDecisionHash ?? null) !== expectedPrevHash) {
+        violations.push(
+          `Entry ${entry.id} at index ${i} expected previousDecisionHash=${expectedPrevHash}, found ${entry.previousDecisionHash ?? null}`,
+        );
+      }
+      const { decisionHash, ...withoutHash } = entry;
+      const recomputed = this.computeDecisionHash(withoutHash);
+      if (decisionHash !== recomputed) {
+        violations.push(`Entry ${entry.id} decisionHash mismatch (tampered provenance payload)`);
+      }
+      if (entry.evidenceRefs) {
+        for (const ev of entry.evidenceRefs) {
+          if (!/^[a-f0-9]{64}$/i.test(ev.contentHash)) {
+            violations.push(`Entry ${entry.id} has invalid evidence contentHash for ${ev.reference}`);
+          }
+        }
+      }
+      expectedPrevHash = decisionHash;
+      latestDecisionHash = decisionHash;
+    }
+
+    return {
+      address,
+      valid: violations.length === 0,
+      totalDecisions: entries.length,
+      chainedDecisions,
+      latestDecisionHash,
+      violations,
+    };
+  }
+
+  private normalizeAndValidateEvidence(
+    evidenceRefs?: KycEvidenceReference[],
+  ): KycEvidenceReference[] {
+    if (!evidenceRefs || evidenceRefs.length === 0) return [];
+    return evidenceRefs.map((ev) => {
+      if (!ev || typeof ev.kind !== 'string' || !ev.kind.trim()) {
+        throw new BadRequestException('Evidence reference kind is required');
+      }
+      if (typeof ev.reference !== 'string' || !ev.reference.trim()) {
+        throw new BadRequestException('Evidence reference identifier is required');
+      }
+      if (typeof ev.contentHash !== 'string' || !/^[a-f0-9]{64}$/i.test(ev.contentHash.trim())) {
+        throw new BadRequestException(
+          `Invalid evidence contentHash for ${ev.reference}: expected 64-char SHA-256 hex`,
+        );
+      }
+      return {
+        kind: ev.kind.trim(),
+        reference: ev.reference.trim(),
+        contentHash: ev.contentHash.trim().toLowerCase(),
+        ...(ev.provider !== undefined ? { provider: ev.provider } : {}),
+        ...(ev.capturedAt !== undefined ? { capturedAt: ev.capturedAt } : {}),
+      };
+    });
+  }
+
+  private computeDecisionHash(entry: Omit<KycAuditEntry, 'decisionHash'>): string {
+    const canonical = JSON.stringify({
+      id: entry.id,
+      address: entry.address,
+      fromStatus: entry.fromStatus,
+      toStatus: entry.toStatus,
+      source: entry.source,
+      actor: entry.actor,
+      reviewerRole: entry.reviewerRole ?? null,
+      reason: entry.reason,
+      providerReference: entry.providerReference,
+      evidenceRefs: entry.evidenceRefs ?? [],
+      sequence: entry.sequence ?? null,
+      previousDecisionHash: entry.previousDecisionHash ?? null,
+      idempotencyKey: entry.idempotencyKey ?? null,
+      expiresAt: entry.expiresAt,
+      timestamp: entry.timestamp,
+    });
+    return crypto.createHash('sha256').update(canonical).digest('hex');
   }
 
   private async persist(
     record: KycRecord,
     entry: KycAuditEntry,
+    previousRecord: KycRecord | null = null,
   ): Promise<void> {
     this.writeLock = this.writeLock.then(async () => {
       try {
-        await Promise.all([
-          this.appendAuditLine(entry),
-          this.writeSnapshot(),
-        ]);
+        await this.appendAuditLine(entry);
+        await this.writeSnapshot();
       } catch (error) {
+        if (previousRecord) {
+          this.records[record.address] = previousRecord;
+        } else {
+          delete this.records[record.address];
+        }
         this.logger.error(
-          `KYC store persist failed for ${record.address}: ${this.message(error)}. In-memory state has been updated; durable storage is inconsistent.`,
+          `KYC store persist failed for ${record.address}: ${this.message(error)}. Rolled back in-memory state to prevent divergence.`,
         );
       }
     });

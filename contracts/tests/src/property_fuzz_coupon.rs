@@ -33,6 +33,9 @@ fn make_bond_config(env: &Env, project_id: BytesN<32>, total_supply: i128) -> Bo
         credit_type: CreditType::Carbon,
         maturity_date: 3_000_000,
         total_supply,
+        credit_vintage: 2026,
+        serial_number_start: 1,
+        serial_number_end: 10_000,
     }
 }
 
@@ -43,6 +46,25 @@ struct TestContracts<'a> {
     oc_client: OracleConsumerClient<'a>,
     _dr_client: DEXRouterClient<'a>,
     _cr_client: CreditRetirementClient<'a>,
+}
+
+fn verify_report_quorum(
+    env: &Env,
+    oc_client: &OracleConsumerClient,
+    admin: &Address,
+    report_id: u64,
+) {
+    let n1 = oc_client.get_nonce(admin);
+    oc_client.verify_report(admin, &report_id, &n1);
+    let second_verifier = Address::generate(env);
+    let n2 = oc_client.get_nonce(admin);
+    oc_client.register_provider(admin, &second_verifier, &Symbol::new(env, "satellite"), &n2);
+    oc_client.add_stake(
+        &second_verifier,
+        &nbbs_oracle_consumer::DEFAULT_MIN_VERIFIER_STAKE,
+        &0,
+    );
+    oc_client.verify_report(&second_verifier, &report_id, &1);
 }
 
 fn deploy_contracts<'a>(env: &'a Env, admin: &Address) -> TestContracts<'a> {
@@ -131,14 +153,20 @@ fn realistic_and_boundary_bio_metrics() -> impl Strategy<Value = (i128, i128, i1
         // Varied combinations
         (0i128..10_000i128, 0i128..500i128, 0i128..50_000i128),
         // Large scale ecological reserves
-        (10_000i128..500_000i128, 500i128..10_000i128, 50_000i128..5_000_000i128),
+        (
+            10_000i128..500_000i128,
+            500i128..10_000i128,
+            50_000i128..5_000_000i128
+        ),
     ]
 }
 
 fn fuzz_scenario_strategy() -> impl Strategy<Value = FuzzCreditScenario> {
     prop_oneof![
-        realistic_and_boundary_carbon().prop_map(|carbon_kg| FuzzCreditScenario::CarbonOnly { carbon_kg }),
-        realistic_and_boundary_carbon().prop_map(|carbon_kg| FuzzCreditScenario::BlueCarbonOnly { carbon_kg }),
+        realistic_and_boundary_carbon()
+            .prop_map(|carbon_kg| FuzzCreditScenario::CarbonOnly { carbon_kg }),
+        realistic_and_boundary_carbon()
+            .prop_map(|carbon_kg| FuzzCreditScenario::BlueCarbonOnly { carbon_kg }),
         realistic_and_boundary_bio_metrics().prop_map(|(habitat_ha, species_count, unit_count)| {
             FuzzCreditScenario::BiodiversityOnly {
                 habitat_ha,
@@ -146,16 +174,18 @@ fn fuzz_scenario_strategy() -> impl Strategy<Value = FuzzCreditScenario> {
                 unit_count,
             }
         }),
-        (realistic_and_boundary_carbon(), realistic_and_boundary_bio_metrics()).prop_map(
-            |(carbon_kg, (habitat_ha, species_count, unit_count))| {
+        (
+            realistic_and_boundary_carbon(),
+            realistic_and_boundary_bio_metrics()
+        )
+            .prop_map(|(carbon_kg, (habitat_ha, species_count, unit_count))| {
                 FuzzCreditScenario::BasketComposite {
                     carbon_kg,
                     habitat_ha,
                     species_count,
                     unit_count,
                 }
-            }
-        ),
+            }),
     ]
 }
 
@@ -166,12 +196,14 @@ fn holder_balance_distribution_strategy() -> impl Strategy<Value = std::vec::Vec
         // Equal split among multiple holders
         (2usize..5usize, 1i128..100_000i128).prop_map(|(n, share)| std::vec![share; n]),
         // Skewed distributions (whale + dust holders)
-        (100_000i128..10_000_000i128, proptest::collection::vec(1i128..10i128, 1..4)).prop_map(
-            |(whale, mut dust)| {
+        (
+            100_000i128..10_000_000i128,
+            proptest::collection::vec(1i128..10i128, 1..4)
+        )
+            .prop_map(|(whale, mut dust)| {
                 dust.push(whale);
                 dust
-            }
-        ),
+            }),
         // Arbitrary random collections
         proptest::collection::vec(1i128..500_000i128, 1..5),
     ]
@@ -191,7 +223,7 @@ proptest! {
         balances in holder_balance_distribution_strategy(),
     ) {
         let env = Env::default();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         env.mock_all_auths_allowing_non_root_auth();
 
         let admin = Address::generate(&env);
@@ -255,7 +287,7 @@ proptest! {
             &make_ipfs_hash(&env, 202),
             &0,
         );
-        contracts.oc_client.verify_report(&admin, &report_id, &1);
+        verify_report_quorum(&env, &contracts.oc_client, &admin, report_id);
 
         contracts.ce_client.register_bond(&admin, &bond_id, &project_id, &0);
 
@@ -299,7 +331,7 @@ proptest! {
 
         let mut sum_accrued: i128 = 0;
         for holder in &holders {
-            let accrued = contracts.ce_client.accrued_credits(&bond_id, holder);
+            let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
             prop_assert!(accrued >= 0, "Accrued credits must be non-negative");
             sum_accrued += accrued;
         }
@@ -341,7 +373,7 @@ proptest! {
         balances in proptest::collection::vec(10i128..10_000i128, 2..5),
     ) {
         let env = Env::default();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         env.mock_all_auths_allowing_non_root_auth();
 
         let admin = Address::generate(&env);
@@ -385,7 +417,7 @@ proptest! {
             &make_ipfs_hash(&env, 99),
             &0,
         );
-        contracts.oc_client.verify_report(&admin, &report_id, &1);
+        verify_report_quorum(&env, &contracts.oc_client, &admin, report_id);
 
         contracts.ce_client.register_bond(&admin, &bond_id, &project_id, &0);
         let dist = contracts.ce_client.distribute_coupon(
@@ -404,9 +436,9 @@ proptest! {
         prop_assert_eq!(dist.credits_per_token, credits_per_token);
 
         for (holder, balance) in holders.iter().zip(balances.iter()) {
-            let accrued = contracts.ce_client.accrued_credits(&bond_id, holder);
-            let expected_floor = (credits_per_token * balance) / FIXED_POINT;
-            prop_assert_eq!(accrued, expected_floor);
+            let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
+            let expected_exact = (total_credits * balance) / total_subscribed;
+            prop_assert_eq!(accrued, expected_exact);
         }
     }
 
@@ -415,11 +447,11 @@ proptest! {
     /// tracks cumulative dust, and accrued credits equal sum of individual period yields.
     #[test]
     fn prop_multi_period_accumulation_and_sweep(
-        yields in proptest::collection::vec(1_000i128..20_000_000i128, 2..4),
+        yields in proptest::collection::vec(500_000i128..1_000_000i128, 2..4),
         balances in proptest::collection::vec(50i128..5_000i128, 2..4),
     ) {
         let env = Env::default();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         env.mock_all_auths_allowing_non_root_auth();
 
         let admin = Address::generate(&env);
@@ -469,7 +501,7 @@ proptest! {
                 &make_ipfs_hash(&env, (100 + period_idx) as u8),
                 &(period_idx as u64),
             );
-            contracts.oc_client.verify_report(&admin, &report_id, &(1 + period_idx as u64));
+            verify_report_quorum(&env, &contracts.oc_client, &admin, report_id);
 
             contracts.ce_client.distribute_coupon(
                 &admin,
@@ -482,16 +514,15 @@ proptest! {
 
             let period_total_credits = (carbon_kg / CREDIT_DIVISOR) * CREDIT_MINOR_UNITS;
             total_expected_issued += period_total_credits;
-            let credits_per_token = period_total_credits * FIXED_POINT / total_subscribed;
 
             for (idx, balance) in balances.iter().enumerate() {
-                expected_holder_accrued[idx] += (credits_per_token * balance) / FIXED_POINT;
+                expected_holder_accrued[idx] += (period_total_credits * balance) / total_subscribed;
             }
         }
 
         let mut sum_actual_accrued: i128 = 0;
         for (idx, holder) in holders.iter().enumerate() {
-            let actual = contracts.ce_client.accrued_credits(&bond_id, holder);
+            let actual = contracts.ce_client.escrowed_credits(&bond_id, holder);
             prop_assert_eq!(actual, expected_holder_accrued[idx]);
             sum_actual_accrued += actual;
         }

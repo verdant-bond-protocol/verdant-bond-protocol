@@ -1,9 +1,12 @@
-import { Injectable, BadRequestException, NotFoundException, Optional, UnauthorizedException } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, NotFoundException, Optional, UnauthorizedException } from '@nestjs/common';
 import { RedisService } from '../common/services/redis.service';
 import { KycStoreService } from '../common/services/kyc-store.service';
 import { InvestorEligibilityCacheService } from './investor-eligibility-cache.service';
 import {
   KycAuditEntry,
+  KycDecisionHistoryResponse,
+  KycEvidenceReference,
+  KycProvenanceVerificationResult,
   KycRecord,
   KycStatus,
   KycStatusSource,
@@ -108,6 +111,79 @@ export class KycService {
     return this.store.listAudit(address, limit);
   }
 
+  /**
+   * Returns ordered KYC decision history along with cryptographic hash-chain
+   * provenance verification (#610).
+   */
+  async getDecisionHistory(
+    address: string,
+    opts: { limit?: number; status?: KycStatus; reviewer?: string } = {},
+  ): Promise<KycDecisionHistoryResponse> {
+    const limit = opts.limit ?? 100;
+    const all = await this.store.listAudit(address, Math.max(limit, 500));
+    const filtered = all.filter((entry) => {
+      if (opts.status && entry.toStatus !== opts.status) return false;
+      if (opts.reviewer && entry.actor !== opts.reviewer) return false;
+      return true;
+    });
+    const decisions = filtered.slice(-limit);
+    const provenance = await this.store.verifyDecisionChain(address);
+    return {
+      address,
+      decisions,
+      total: filtered.length,
+      provenance,
+    };
+  }
+
+  async verifyDecisionProvenance(address: string): Promise<KycProvenanceVerificationResult> {
+    return this.store.verifyDecisionChain(address);
+  }
+
+  /**
+   * Records an authorized reviewer KYC decision with mandatory reviewer
+   * identity, evidence provenance, and idempotency support (#610).
+   */
+  async recordDecision(input: {
+    address: string;
+    toStatus: KycStatus;
+    reviewerAddress: string;
+    reviewerRole?: string;
+    reason: string;
+    evidenceRefs: KycEvidenceReference[];
+    providerReference?: string | null;
+    expiresAt?: number | null;
+    idempotencyKey?: string;
+    source?: KycStatusSource;
+    hasReviewerPermission?: boolean;
+  }): Promise<{ record: KycRecord; entry: KycAuditEntry; isNew: boolean }> {
+    if (!input.reviewerAddress || !input.reviewerAddress.trim()) {
+      throw new ForbiddenException('Authenticated reviewer identity is required');
+    }
+    if (input.hasReviewerPermission === false) {
+      throw new ForbiddenException('Reviewer lacks KYC decision authorization');
+    }
+    if (!input.reason || !input.reason.trim()) {
+      throw new BadRequestException('Decision reason is required');
+    }
+    if (!Array.isArray(input.evidenceRefs) || input.evidenceRefs.length === 0) {
+      throw new BadRequestException(
+        'At least one evidence reference with SHA-256 contentHash is required for KYC decisions',
+      );
+    }
+
+    return this.transitionStatus(input.address, input.toStatus, {
+      source: input.source ?? 'admin',
+      actor: input.reviewerAddress.trim(),
+      reviewerRole: input.reviewerRole ?? 'compliance_reviewer',
+      reason: input.reason.trim(),
+      providerReference: input.providerReference ?? null,
+      evidenceRefs: input.evidenceRefs,
+      idempotencyKey: input.idempotencyKey ?? null,
+      expiresAt: input.expiresAt ?? null,
+    });
+  }
+
   async listAll(): Promise<KycRecord[]> {
     return (await this.store.list()).map((r) => ({
       ...r,
@@ -121,8 +197,11 @@ export class KycService {
     opts: {
       source?: KycStatusSource;
       actor?: string | null;
+      reviewerRole?: string | null;
       reason?: string | null;
       providerReference?: string | null;
+      evidenceRefs?: KycEvidenceReference[];
+      idempotencyKey?: string | null;
       expiresAt?: number | null;
     } = {},
   ): Promise<{ record: KycRecord; entry: KycAuditEntry; isNew: boolean }> {
@@ -136,8 +215,11 @@ export class KycService {
       toStatus,
       source,
       actor: opts.actor ?? null,
+      reviewerRole: opts.reviewerRole ?? null,
       reason: opts.reason ?? null,
       providerReference: opts.providerReference ?? null,
+      evidenceRefs: opts.evidenceRefs,
+      idempotencyKey: opts.idempotencyKey ?? null,
       expiresAt: opts.expiresAt ?? null,
     });
 
@@ -146,9 +228,29 @@ export class KycService {
       await this.writeThroughCache(result.record);
       this.eligibilityCache?.onKycStatusChanged(
         address,
-        (result.entry as KycAuditEntry).fromStatus ?? null,
-        result.record.status,
+        `kyc:transition_failed->${toStatus}`,
+        null,
+        toStatus,
       );
+      throw err;
+    }
+
+    if (result.isNew || (result.entry as KycAuditEntry).id) {
+      try {
+        await this.invalidateCache(address);
+        await this.writeThroughCache(result.record);
+      } finally {
+        // Runs after the Redis refresh, and also when Redis fails: a Redis
+        // outage must not leave a stale "eligible" decision cached after a
+        // committed KYC change, and any lookup that read the old Redis record
+        // in the meantime started on the old generation, so its write is
+        // discarded (#783).
+        this.eligibilityCache?.onKycStatusChanged(
+          address,
+          (result.entry as KycAuditEntry).fromStatus ?? null,
+          result.record.status,
+        );
+      }
     }
     return result;
   }

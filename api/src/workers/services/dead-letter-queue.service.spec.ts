@@ -1,3 +1,4 @@
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { DeadLetterQueueService } from './dead-letter-queue.service';
 import { TelemetryService } from '../../common/services/telemetry.service';
@@ -96,5 +97,62 @@ describe('DeadLetterQueueService', () => {
       force: true,
     });
     expect(results[0].status).toBe('QUEUED');
+  });
+
+  it('inspects by jobId with payload redaction and rejects missing jobs', async () => {
+    const sensitiveJob: Job = {
+      ...mockJob,
+      id: 'job-sensitive',
+      payload: {
+        type: JobType.RECONCILIATION,
+        data: { idempotencyKey: 'idem-1', apiKey: 'top-secret', bondId: 42 },
+      },
+    };
+    await service.recordFailure(sensitiveJob, new Error('Connection timeout'));
+    const inspected = await service.inspectByJobId('job-sensitive', {
+      id: 'op-1',
+      permissions: ['ops:read'],
+    });
+    expect(inspected.status).toBe('SAFE_TO_RETRY');
+    expect(inspected.redactedPayload?.apiKey).toBe('[REDACTED]');
+    expect(inspected.redactedPayload?.idempotencyKey).toBe('idem-1');
+    await expect(
+      service.inspectByJobId('missing-job', { id: 'op-1', permissions: ['ops:read'] }),
+    ).rejects.toThrow(NotFoundException);
+  });
+
+  it('supports dry-run retry, blocks duplicate retries without force, and enforces authorization', async () => {
+    jobQueue.enqueue.mockResolvedValue({ ...mockJob, id: 'job-requeued' });
+    const idempotentJob: Job = {
+      ...mockJob,
+      id: 'job-safe',
+      payload: { type: JobType.RECONCILIATION, data: { idempotencyKey: 'idem-safe' } },
+    };
+    await service.recordFailure(idempotentJob, new Error('Connection timeout'));
+    await service.inspectByJobId('job-safe', { id: 'admin-1', roles: ['ADMIN'] });
+
+    const dryRun = await service.dryRunRetry(
+      { jobIds: ['job-safe', 'unknown-job'] },
+      { id: 'reader-1', permissions: ['ops:read'] },
+    );
+    expect(dryRun[0].eligible).toBe(true);
+    expect(dryRun[1].decision).toBe('NOT_FOUND');
+
+    await expect(
+      service.retryEntries({ jobIds: ['job-safe'] }, { id: 'reader-1', permissions: ['ops:read'] }),
+    ).rejects.toThrow(ForbiddenException);
+
+    const firstRetry = await service.retryEntries(
+      { jobIds: ['job-safe'] },
+      { id: 'op-1', permissions: ['ops:repair'] },
+    );
+    expect(firstRetry[0].status).toBe('QUEUED');
+
+    const duplicateRetry = await service.retryEntries(
+      { jobIds: ['job-safe'] },
+      { id: 'op-1', permissions: ['ops:repair'] },
+    );
+    expect(duplicateRetry[0].status).toBe('REJECTED');
+    expect(duplicateRetry[0].reason).toContain('already remediated');
   });
 });

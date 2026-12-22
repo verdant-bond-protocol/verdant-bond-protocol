@@ -93,13 +93,23 @@ mod integration {
     /// report; see "Multi-Source Verification Threshold" in
     /// docs/oracle-design.md.
     fn verify_with_quorum(
-        _env: &Env,
+        env: &Env,
         oc_client: &OracleConsumerClient,
         admin: &Address,
         report_id: u64,
-        admin_nonce: u64,
+        _admin_nonce: u64,
     ) {
-        oc_client.verify_report(admin, &report_id, &admin_nonce);
+        let n1 = oc_client.get_nonce(admin);
+        oc_client.verify_report(admin, &report_id, &n1);
+        let second_verifier = Address::generate(env);
+        let n2 = oc_client.get_nonce(admin);
+        oc_client.register_provider(admin, &second_verifier, &Symbol::new(env, "satellite"), &n2);
+        oc_client.add_stake(
+            &second_verifier,
+            &nbbs_oracle_consumer::DEFAULT_MIN_VERIFIER_STAKE,
+            &0,
+        );
+        oc_client.verify_report(&second_verifier, &report_id, &1);
     }
 
     mod full_lifecycle {
@@ -326,9 +336,9 @@ mod integration {
                 credit_type: CreditType::BlueCarbon,
                 maturity_date: 3_000_000,
                 total_supply: 10_000,
-            credit_vintage: 2024,
-            serial_number_start: 1,
-            serial_number_end: 10_000,
+                credit_vintage: 2024,
+                serial_number_start: 1,
+                serial_number_end: 10_000,
             };
             let bond_id = contracts.bi_client.issue_bond(&admin, &config, &0);
             assert_eq!(bond_id, 1);
@@ -701,7 +711,7 @@ mod integration {
     mod dex {
         use super::*;
 
-        fn configure_market(
+        pub(super) fn configure_market(
             env: &Env,
             contracts: &TestContracts,
             admin: &Address,
@@ -1425,12 +1435,12 @@ mod integration {
 
             // Every contract's admin nonce is independent, so each hand-over is
             // that admin's first call on that contract.
-            contracts.pr_client.set_admin(&admin, &gov_addr);
-            contracts.bi_client.set_admin(&admin, &gov_addr);
-            contracts.oc_client.set_admin(&admin, &gov_addr);
-            contracts.ce_client.set_admin(&admin, &gov_addr);
-            contracts.dr_client.set_admin(&admin, &gov_addr);
-            contracts.cr_client.set_admin(&admin, &gov_addr);
+            contracts.pr_client.set_admin(&admin, &gov_addr, &0);
+            contracts.bi_client.set_admin(&admin, &gov_addr, &0);
+            contracts.oc_client.set_admin(&admin, &gov_addr, &0);
+            contracts.ce_client.set_admin(&admin, &gov_addr, &0);
+            contracts.dr_client.set_admin(&admin, &gov_addr, &0);
+            contracts.cr_client.set_admin(&admin, &gov_addr, &0);
 
             let targets = [
                 contracts.pr_client.address.clone(),
@@ -1445,28 +1455,31 @@ mod integration {
             for (i, target) in targets.iter().enumerate() {
                 let i = i as u64;
                 gov.add_to_allow_list(&allower, target, &method, &(2 * i));
-                let proposal_id = gov.propose(
+                let args = soroban_sdk::vec![&env, new_admin.clone().into_val(&env)];
+                let proposal_id = gov.propose_with_track(
                     &proposer,
                     target,
                     &method,
-                    &soroban_sdk::vec![&env, new_admin.clone().into_val(&env)],
+                    &args,
                     &Symbol::new(&env, "rotate"),
-                    &(2 * i),
+                    &nbbs_governance::GovernanceTrack::Critical,
+                    &(3 * i),
                 );
                 gov.vote_approve(&voter, &proposal_id, &i);
-                // One vote short of the threshold: nothing may execute yet.
+                gov.vote_approve(&proposer, &proposal_id, &(3 * i + 1));
+                // One vote short of the Critical threshold (3): nothing may execute yet.
                 assert!(gov
-                    .try_execute(&proposer, &proposal_id, &(2 * i + 1))
+                    .try_execute(&proposer, &proposal_id, &(3 * i + 2))
                     .is_err());
                 gov.vote_approve(&allower, &proposal_id, &(2 * i + 1));
                 // Queued, but the timelock has not elapsed.
                 assert!(gov
-                    .try_execute(&proposer, &proposal_id, &(2 * i + 1))
+                    .try_execute(&proposer, &proposal_id, &(3 * i + 2))
                     .is_err());
 
-                now += DEFAULT_TIMELOCK_SECONDS;
+                now += DEFAULT_TIMELOCK_SECONDS.max(7 * 86_400);
                 env.ledger().set_timestamp(now);
-                gov.execute(&proposer, &proposal_id, &(2 * i + 1));
+                gov.execute(&proposer, &proposal_id, &(3 * i + 2));
             }
 
             assert_eq!(contracts.pr_client.get_admin(), new_admin);
@@ -1541,7 +1554,7 @@ mod integration {
                     .bi_client
                     .subscribe(&alice, &bond_id, &order_amount, &0);
 
-                configure_market(&env, &contracts, &admin, bond_id, price);
+                super::dex::configure_market(&env, &contracts, &admin, bond_id, price);
                 let quote = Symbol::new(&env, "USDC");
                 let order_id = contracts.dr_client.list_bond_tokens(
                     &alice,
@@ -1676,13 +1689,6 @@ mod integration {
                 let mut distributed = 0i128;
                 for (holder, &amount) in holders.iter().zip(balances.iter()) {
                     let expected = total_credits * amount / total_subscribed;
-                    let accrued = contracts.ce_client.accrued_credits(&bond_id, holder);
-                    let cpt = if total_credits > 0 {
-                        total_credits * nbbs_coupon_engine::FIXED_POINT / total_subscribed
-                    } else {
-                        0
-                    };
-                    let expected = cpt * amount / nbbs_coupon_engine::FIXED_POINT;
                     let accrued = contracts.ce_client.escrowed_credits(&bond_id, holder);
                     prop_assert_eq!(accrued, expected);
                     distributed += expected;
@@ -1795,7 +1801,9 @@ mod integration {
 
             // Subscribe
             contracts.bi_client.subscribe(&bob, &bond_id, &3_000, &0);
-            contracts.bi_client.subscribe(&charlie, &bond_id, &6_000, &0); // 9_000 total subscribed out of 10_000
+            contracts
+                .bi_client
+                .subscribe(&charlie, &bond_id, &6_000, &0); // 9_000 total subscribed out of 10_000
 
             contracts.oc_client.register_provider(
                 &admin,
@@ -1837,19 +1845,27 @@ mod integration {
                 .oc_client
                 .verify_report(&second_verifier, &report_id, &1);
 
+            contracts
+                .ce_client
+                .register_bond(&admin, &bond_id, &project_id, &0);
+            let holders = soroban_sdk::vec![&env, bob.clone(), charlie.clone()];
+            let dist_result = contracts
+                .ce_client
+                .distribute_coupon(&admin, &bond_id, &0, &holders, &report_id, &1);
+
             let u = nbbs_coupon_engine::CREDIT_MINOR_UNITS;
-            let bob_accrued = contracts.ce_client.accrued_credits(&bond_id, &bob);
-            let charlie_accrued = contracts.ce_client.accrued_credits(&bond_id, &charlie);
+            let bob_accrued = contracts.ce_client.escrowed_credits(&bond_id, &bob);
+            let charlie_accrued = contracts.ce_client.escrowed_credits(&bond_id, &charlie);
             let undistributed = contracts.ce_client.get_undistributed_total(&bond_id);
             let total_issued = bob_accrued + charlie_accrued + undistributed;
-            
+
             assert_eq!(dist_result.total_credits, bob_accrued + charlie_accrued);
             assert_eq!(bob_accrued, (total_issued * 3_000) / 9_000);
             assert_eq!(charlie_accrued, (total_issued * 6_000) / 9_000);
-            
+
             // Bob claims partial (10 * u)
-            let credit_hash_1 = make_ipfs_hash(&env, 42);
-            let retire_id_1 = contracts.cr_client.retire_credits(
+            let _credit_hash_1 = make_ipfs_hash(&env, 42);
+            let _retire_id_1 = contracts.cr_client.retire_credits(
                 &bob,
                 &bond_id,
                 &(10 * u),
@@ -1857,13 +1873,13 @@ mod integration {
                 &make_ipfs_hash(&env, 42),
                 &0,
             );
-            
+
             let bob_retired_1 = contracts.cr_client.get_total_retired(&bob);
             assert_eq!(bob_retired_1, 10 * u);
             let bob_remaining = bob_accrued - (10 * u);
-            
+
             // Duplicate claim attempt / claiming more than remaining
-            let credit_hash_2 = make_ipfs_hash(&env, 43);
+            let _credit_hash_2 = make_ipfs_hash(&env, 43);
             let res = contracts.cr_client.try_retire_credits(
                 &bob,
                 &bond_id,
@@ -1873,14 +1889,16 @@ mod integration {
                 &1,
             );
             assert!(res.is_err());
-            
+
             // Admin sweeps
-            let swept = contracts.ce_client.sweep_undistributed(&admin, &bond_id, &2);
+            let swept = contracts
+                .ce_client
+                .sweep_undistributed(&admin, &bond_id, &2);
             assert_eq!(swept, undistributed);
             assert_eq!(contracts.ce_client.get_undistributed_total(&bond_id), 0);
-            
+
             // Post-sweep claim succeeds for remaining balances
-            let retire_id_2 = contracts.cr_client.retire_credits(
+            let _retire_id_2 = contracts.cr_client.retire_credits(
                 &bob,
                 &bond_id,
                 &bob_remaining,
@@ -1889,15 +1907,19 @@ mod integration {
                 &1,
             );
             assert_eq!(contracts.cr_client.get_total_retired(&bob), bob_accrued);
-            
+
             // Final accounting check
             let bob_retired = contracts.cr_client.get_total_retired(&bob);
             assert_eq!(bob_retired, bob_accrued);
             let charlie_retired = contracts.cr_client.get_total_retired(&charlie); // 0
-            let charlie_remaining = contracts.ce_client.accrued_credits(&bond_id, &charlie);
-            
+            let charlie_remaining = contracts.ce_client.escrowed_credits(&bond_id, &charlie);
+
             assert_eq!(
-                bob_retired + charlie_retired + charlie_remaining + swept + contracts.ce_client.get_undistributed_total(&bond_id),
+                bob_retired
+                    + charlie_retired
+                    + charlie_remaining
+                    + swept
+                    + contracts.ce_client.get_undistributed_total(&bond_id),
                 total_issued
             );
         }

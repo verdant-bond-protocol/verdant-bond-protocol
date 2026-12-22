@@ -255,7 +255,7 @@ fn test_cancel_subscription_refunds_escrow_safely() {
     env.ledger().set_sequence_number(12);
     let bal_before = token_client.balance(&a);
     client.commit_subscription(&a, &bond, &4, &0);
-    assert_eq!(token_client.balance(&a), bal_before - 400);
+    assert_eq!(token_client.balance(&a), bal_before - 4000);
 
     // Cancel pending subscription before cutoff
     let nonce = client.get_nonce(&a);
@@ -268,13 +268,13 @@ fn test_cancel_subscription_refunds_escrow_safely() {
     let state = client.get_subscription(&bond);
     let order = state.orders.get(0).unwrap();
     assert_eq!(order.requested, 0);
-    assert_eq!(order.refunded, 400);
+    assert_eq!(order.refunded, 4000);
 
     // Settle after cutoff
     env.ledger().set_sequence_number(21);
     let settled = client.settle_subscription(&bond);
     assert!(settled.settled);
-    assert_eq!(client.get_balance(&bond, &a), 0);
+    assert_eq!(client.get_holder_balance(&bond, &a), 0);
 }
 
 #[test]
@@ -282,6 +282,8 @@ fn test_cancel_subscription_failures_and_retry() {
     let (env, client, admin, _) = setup();
     let (bond, token, _) = auction(&env, &client, &admin, 10, 10);
     let a = admit(&env, &client, &admin, bond, &token, 1);
+    // Admission is sealed at the open ledger, so admit b up front.
+    let b = admit(&env, &client, &admin, bond, &token, 2);
 
     // Failure: cancel before committing
     env.ledger().set_sequence_number(12);
@@ -305,7 +307,6 @@ fn test_cancel_subscription_failures_and_retry() {
     );
 
     // Failure path: cancel after cutoff fails with AuctionClosed
-    let b = admit(&env, &client, &admin, bond, &token, 2);
     let nonce_b = client.get_nonce(&b);
     client.commit_subscription(&b, &bond, &2, &nonce_b);
     env.ledger().set_sequence_number(25);

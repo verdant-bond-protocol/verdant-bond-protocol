@@ -418,8 +418,4 @@ export class ApiService {
       this.http.get<BondDetailResponse>(`/api/bonds/${id}/detail`, { params }),
     );
   }
-
-  getTransactionStatus(hash: string): Observable<TransactionStatusResponse> {
-    return this.withProblemDetails(this.http.get<TransactionStatusResponse>(`/api/stellar/transactions/${hash}`));
-  }
 }

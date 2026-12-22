@@ -50,7 +50,9 @@ import {
 import { toBigIntString } from '../common/utils';
 import { ConfigService } from '../config/config.service';
 import { OracleService } from '../oracle/oracle.service';
+import { CertificationHashVerifierService } from '../projects/certification-hash-verifier.service';
 import { ReportStatus } from '../oracle/interfaces/oracle.interface';
+import { HolderDistributionBudgetService } from './holder-distribution-budget.service';
 
 
 const BOND_ERROR_CODE = {
@@ -81,12 +83,33 @@ export class BondsService {
     @Optional() private readonly complianceAttestation?: ComplianceAttestationService,
     @Optional() private readonly complianceRulesEngine?: ComplianceRulesEngine,
     @Optional() private readonly complianceSnapshots?: ComplianceSnapshotService,
+    @Optional() private readonly certificationVerifier?: CertificationHashVerifierService,
   ) {}
 
-  async create(dto: CreateBondDto): Promise<BondResponse> {
+  async create(dto: CreateBondDto, actorAddress?: string): Promise<BondResponse> {
     const adminSecret = this.getAdminSecret();
     const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
 
+    const shouldVerifyCertification =
+      Boolean(dto.requireCertificationVerification) ||
+      dto.expectedCertificationHash !== undefined ||
+      dto.numericProjectId !== undefined;
+
+    if (shouldVerifyCertification) {
+      if (!this.certificationVerifier) {
+        throw new ServiceUnavailableException(
+          'Project certification hash verifier is unavailable; refusing bond issuance fail-closed',
+        );
+      }
+      await this.certificationVerifier.verifyBeforeIssuance({
+        numericProjectId: dto.numericProjectId,
+        projectHexId: dto.projectId,
+        expectedCertificationHash: dto.expectedCertificationHash,
+        expectedCertificationCid: dto.expectedCertificationCid,
+        actorAddress: actorAddress ?? adminAddress,
+        requireVerification: true,
+      });
+    }
 
     const nonce = await this.nonceService.next(this.configService.getBondIssuerAddress(), adminAddress);
 
@@ -355,13 +378,74 @@ export class BondsService {
     }
   }
 
+  private async submitCouponBatchOnChain(
+    id: number,
+    periodIndex: number,
+    reportId: number,
+    holderAddresses: string[],
+    offset: number,
+    effectiveLimit: number,
+    adminSecret: string,
+    adminAddress: string,
+  ): Promise<CouponBatchDistributionResponse> {
+    const nonce = await this.nonceService.next(this.configService.getCouponEngineAddress(), adminAddress);
+
+    const { result, transactionHash } = await this.contractService.invokeContractMethod(
+      this.configService.getCouponEngineAddress(),
+      'distribute_coupon_batch',
+      adminSecret,
+      [
+        Address.fromString(adminAddress).toScVal(),
+        nativeToScVal(BigInt(id), { type: 'u64' }),
+        nativeToScVal(periodIndex, { type: 'u32' }),
+        xdr.ScVal.scvVec(holderAddresses.map((h) => Address.fromString(h).toScVal())),
+        nativeToScVal(BigInt(reportId), { type: 'u64' }),
+        nativeToScVal(offset, { type: 'u32' }),
+        nativeToScVal(effectiveLimit, { type: 'u32' }),
+        nativeToScVal(BigInt(nonce), { type: 'u64' }),
+      ],
+      adminAddress,
+    );
+
+    const parsed = scValToNative(result) as any[];
+    const processedCredits = toBigIntString(parsed?.[2] ?? 0);
+    const newCursor = offset + effectiveLimit;
+    const batchComplete = newCursor >= holderAddresses.length;
+
+    if (batchComplete) {
+      await this.complianceSnapshots?.capture(
+        `bond:${id}:coupon:${periodIndex}`,
+        'COUPON_DISTRIBUTED',
+        id,
+        {
+          periodIndex,
+          reportId,
+          holderAddresses,
+          totalCredits: processedCredits,
+          transactionHash,
+        },
+      );
+    }
+
+    return {
+      bondId: id,
+      periodIndex,
+      offset,
+      limit: effectiveLimit,
+      processedCount: effectiveLimit,
+      cursor: newCursor,
+      batchComplete,
+      totalCredits: processedCredits,
+      transactionHash: transactionHash ?? '',
+    };
+  }
+
   async distributeCouponBatch(
     id: number,
     dto: DistributeCouponBatchDto,
   ): Promise<CouponBatchDistributionResponse> {
     const adminSecret = this.getAdminSecret();
     const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
-    const nonce = await this.nonceService.next(this.configService.getCouponEngineAddress(), adminAddress);
 
     if (dto.limit > 100) {
       throw new BadRequestException('Batch limit exceeds maximum allowed limit of 100');
@@ -389,55 +473,39 @@ export class BondsService {
 
     const effectiveLimit = Math.min(dto.limit, holderAddresses.length - dto.offset);
 
-    const { result, transactionHash } = await this.contractService.invokeContractMethod(
-      this.configService.getCouponEngineAddress(),
-      'distribute_coupon_batch',
-      adminSecret,
-      [
-        Address.fromString(adminAddress).toScVal(),
-        nativeToScVal(BigInt(id), { type: 'u64' }),
-        nativeToScVal(dto.periodIndex, { type: 'u32' }),
-        xdr.ScVal.scvVec(holderAddresses.map((h) => Address.fromString(h).toScVal())),
-        nativeToScVal(BigInt(dto.reportId), { type: 'u64' }),
-        nativeToScVal(dto.offset, { type: 'u32' }),
-        nativeToScVal(effectiveLimit, { type: 'u32' }),
-        nativeToScVal(BigInt(nonce), { type: 'u64' }),
-      ],
-      adminAddress,
-    );
-
-    const parsed = scValToNative(result) as any[];
-    const processedCredits = toBigIntString(parsed?.[2] ?? 0);
-    const newCursor = dto.offset + effectiveLimit;
-    const batchComplete = newCursor >= holderAddresses.length;
-
-    if (batchComplete) {
-      await this.complianceSnapshots?.capture(
-        `bond:${id}:coupon:${dto.periodIndex}`,
-        'COUPON_DISTRIBUTED',
-        id,
-        {
-          periodIndex: dto.periodIndex,
-          reportId: dto.reportId,
-          holderAddresses,
-          totalCredits: processedCredits,
-          transactionHash,
-        },
-      );
+    if (this.distributionBudget) {
+      const { result } = await this.distributionBudget.executeBatchWithBudget({
+        bondId: id,
+        periodIndex: dto.periodIndex,
+        offset: dto.offset,
+        limit: effectiveLimit,
+        totalHolders: holderAddresses.length,
+        execute: () =>
+          this.submitCouponBatchOnChain(
+            id,
+            dto.periodIndex,
+            dto.reportId,
+            holderAddresses,
+            dto.offset,
+            effectiveLimit,
+            adminSecret,
+            adminAddress,
+          ),
+        extractTxHash: (res) => res.transactionHash,
+      });
+      return result;
     }
 
-    return {
-      bondId: id,
-      periodIndex: dto.periodIndex,
-      offset: dto.offset,
-      limit: effectiveLimit,
-      processedCount: effectiveLimit,
-      cursor: newCursor,
-      batchComplete,
-      totalCredits: processedCredits,
-      transactionHash: transactionHash ?? '',
-    };
-
+    return this.submitCouponBatchOnChain(
+      id,
+      dto.periodIndex,
+      dto.reportId,
+      holderAddresses,
+      dto.offset,
+      effectiveLimit,
+      adminSecret,
+      adminAddress,
+    );
   }
 
   async distributeCoupon(id: number, dto: DistributeCouponDto): Promise<CouponDistributionResponse> {
@@ -459,10 +527,44 @@ export class BondsService {
       }
     }
 
-    if (holderAddresses.length > BondsService.MAX_SAFE_BATCH_SIZE) {
+    const effectiveBatchSize = this.distributionBudget
+      ? this.distributionBudget.getPolicy(id).maxHoldersPerBatch
+      : BondsService.MAX_SAFE_BATCH_SIZE;
+
+    if (holderAddresses.length > effectiveBatchSize) {
+      if (this.distributionBudget) {
+        const runResult = await this.distributionBudget.executeDistributionRun({
+          bondId: id,
+          periodIndex: dto.periodIndex,
+          reportId: dto.reportId,
+          totalHolders: holderAddresses.length,
+          requestedBatchSize: effectiveBatchSize,
+          executeBatch: (offset, limit) =>
+            this.submitCouponBatchOnChain(
+              id,
+              dto.periodIndex,
+              dto.reportId,
+              holderAddresses,
+              offset,
+              limit,
+              adminSecret,
+              adminAddress,
+            ),
+          extractCursor: (res) => res.cursor,
+          extractTotalCredits: (res) => res.totalCredits,
+          extractTxHash: (res) => res.transactionHash,
+        });
+
+        return {
+          bondId: runResult.bondId,
+          periodIndex: runResult.periodIndex,
+          totalCredits: runResult.totalCredits,
+          holderCount: runResult.holderCount,
+        };
+      }
+
       let offset = 0;
       let totalCredits = 0n;
-      let lastTxHash = '';
 
       while (offset < holderAddresses.length) {
         const batchLimit = Math.min(
@@ -477,7 +579,6 @@ export class BondsService {
         });
 
         offset = batchResult.cursor;
-        lastTxHash = batchResult.transactionHash;
         totalCredits = BigInt(batchResult.totalCredits);
       }
 
@@ -489,21 +590,37 @@ export class BondsService {
       };
     }
 
-    const nonce = await this.nonceService.next(this.configService.getCouponEngineAddress(), adminAddress);
+    const executeSingleDistribution = async () => {
+      const nonce = await this.nonceService.next(this.configService.getCouponEngineAddress(), adminAddress);
+      void nonce;
+      return this.contractService.invokeContractMethod(
+        this.configService.getCouponEngineAddress(),
+        'distribute_coupon',
+        adminSecret,
+        [
+          Address.fromString(adminAddress).toScVal(),
+          nativeToScVal(BigInt(id), { type: 'u64' }),
+          nativeToScVal(dto.periodIndex, { type: 'u32' }),
+          xdr.ScVal.scvVec(holderAddresses.map((h) => Address.fromString(h).toScVal())),
+          nativeToScVal(BigInt(dto.reportId), { type: 'u64' }),
+        ],
+        adminAddress,
+      );
+    };
 
-    const { result, transactionHash } = await this.contractService.invokeContractMethod(
-      this.configService.getCouponEngineAddress(),
-      'distribute_coupon',
-      adminSecret,
-      [
-        Address.fromString(adminAddress).toScVal(),
-        nativeToScVal(BigInt(id), { type: 'u64' }),
-        nativeToScVal(dto.periodIndex, { type: 'u32' }),
-        xdr.ScVal.scvVec(holderAddresses.map((h) => Address.fromString(h).toScVal())),
-        nativeToScVal(BigInt(dto.reportId), { type: 'u64' }),
-      ],
-      adminAddress,
-    );
+    const { result, transactionHash } = this.distributionBudget
+      ? (
+          await this.distributionBudget.executeBatchWithBudget({
+            bondId: id,
+            periodIndex: dto.periodIndex,
+            offset: 0,
+            limit: holderAddresses.length,
+            totalHolders: holderAddresses.length,
+            execute: executeSingleDistribution,
+            extractTxHash: (res) => res.transactionHash ?? '',
+          })
+        ).result
+      : await executeSingleDistribution();
 
     const parsed = scValToNative(result) as any[];
     await this.complianceSnapshots?.capture(

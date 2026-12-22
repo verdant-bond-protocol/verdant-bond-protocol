@@ -1,9 +1,9 @@
 #![no_std]
-#![allow(deprecated)]
+#![allow(deprecated, clippy::too_many_arguments)]
 use nbbs_shared::DEXError;
 use soroban_sdk::{
-    contract, contractimpl, contracttype, vec, xdr::ToXdr, Address, BytesN, Env, IntoVal,
-    Symbol, Vec,
+    contract, contractimpl, contracttype, vec, xdr::ToXdr, Address, BytesN, Env, IntoVal, Symbol,
+    Vec,
 };
 
 /// Issue #188: versioned-interface convention. Bump on a breaking storage
@@ -613,9 +613,23 @@ impl DEXRouter {
             .set(&DataKey::CouponEngineAddress, &coupon_engine_address);
     }
 
-    pub fn set_admin(env: Env, current_admin: Address, new_admin: Address) -> Result<(), DEXError> {
+    pub fn set_admin(
+        env: Env,
+        current_admin: Address,
+        new_admin: Address,
+        nonce: u64,
+    ) -> Result<(), DEXError> {
         current_admin.require_auth();
         require_admin(&env, &current_admin)?;
+        let expected_nonce = get_nonce(&env, &current_admin);
+        if nonce != expected_nonce {
+            return Err(DEXError::InvalidNonce);
+        }
+        set_nonce(
+            &env,
+            &current_admin,
+            expected_nonce.checked_add(1).ok_or(DEXError::Overflow)?,
+        );
         env.storage().instance().set(&DataKey::Admin, &new_admin);
         env.events().publish(
             (Symbol::new(&env, "admin_changed"),),
@@ -1375,7 +1389,9 @@ impl DEXRouter {
 #[cfg(test)]
 mod test {
     use super::*;
-    mod atomic_settlement_test { include!("atomic_settlement_test.rs"); }
+    mod atomic_settlement_test {
+        include!("atomic_settlement_test.rs");
+    }
     use soroban_sdk::{
         testutils::{Address as _, Ledger},
         vec, BytesN, Env, Symbol,
@@ -1407,7 +1423,7 @@ mod test {
             credit_vintage: 2024,
             serial_number_start: 1,
             serial_number_end: 10_000,
-            };
+        };
 
         let bond_id = issuer_client.issue_bond(&issuer_admin, &bond_config, &0);
 
@@ -1591,7 +1607,10 @@ mod test {
         let buyer = Address::generate(&env);
         let (_issuer_admin, issuer_id, bond_id, seller) =
             setup_bond_and_holder(&env, 10_000, 5_000);
-        let contract_id = env.register(DEXRouter, (admin.clone(), issuer_id, Address::generate(&env)));
+        let contract_id = env.register(
+            DEXRouter,
+            (admin.clone(), issuer_id, Address::generate(&env)),
+        );
         let client = DEXRouterClient::new(&env, &contract_id);
         configure_test_market(
             &env,
@@ -1644,7 +1663,10 @@ mod test {
         let buyer = Address::generate(&env);
         let (_issuer_admin, issuer_id, _bond_id, _seller) =
             setup_bond_and_holder(&env, 10_000, 5_000);
-        let contract_id = env.register(DEXRouter, (admin.clone(), issuer_id, Address::generate(&env)));
+        let contract_id = env.register(
+            DEXRouter,
+            (admin.clone(), issuer_id, Address::generate(&env)),
+        );
         let client = DEXRouterClient::new(&env, &contract_id);
         let quote_asset = Symbol::new(&env, "USDC");
         client.deposit_quote(&buyer, &quote_asset, &2_000i128, &0);
@@ -1675,7 +1697,10 @@ mod test {
         let buyer = Address::generate(&env);
         let (_issuer_admin, issuer_id, bond_id, seller) =
             setup_bond_and_holder(&env, 10_000, 5_000);
-        let contract_id = env.register(DEXRouter, (admin.clone(), issuer_id, Address::generate(&env)));
+        let contract_id = env.register(
+            DEXRouter,
+            (admin.clone(), issuer_id, Address::generate(&env)),
+        );
         let client = DEXRouterClient::new(&env, &contract_id);
         let order_id = client.list_bond_tokens(
             &seller,
@@ -1811,28 +1836,36 @@ mod test {
         // Oracle updates are admin-only even when the caller supplies the
         // expected nonce and can authorize the invocation.
         assert_eq!(
-            client.try_update_oracle_reference(&stranger, &bond_id, &quote_asset, &100, &1, &10, &0),
+            client.try_update_oracle_reference(
+                &stranger,
+                &bond_id,
+                &quote_asset,
+                &100,
+                &1,
+                &10,
+                &0
+            ),
             Err(Ok(DEXError::Unauthorized))
         );
         assert_eq!(client.get_nonce(&stranger), 0);
 
         env.ledger().set_timestamp(61);
         assert_eq!(
-            client.try_execute_purchase(&buyer, &order_id, &100, &1, &0),
+            client.try_execute_purchase(&buyer, &order_id, &100, &1, &1),
             Err(Ok(DEXError::OracleStale))
         );
 
         // The stale-feed failure happens before settlement effects. The
         // buyer can retry the same order and nonce after a fresh admin update.
-        assert_eq!(client.get_nonce(&buyer), 0);
+        assert_eq!(client.get_nonce(&buyer), 1);
         assert_eq!(client.get_quote_balance(&buyer, &quote_asset), 1_000);
         assert_eq!(client.get_quote_balance(&seller, &quote_asset), 0);
         assert_eq!(client.get_order(&order_id).amount, 10);
         assert_eq!(client.get_seller_bond_escrow(&seller, &bond_id), 10);
 
         client.update_oracle_reference(&admin, &bond_id, &quote_asset, &100, &61, &10, &2);
-        client.execute_purchase(&buyer, &order_id, &100, &1, &0);
-        assert_eq!(client.get_nonce(&buyer), 1);
+        client.execute_purchase(&buyer, &order_id, &100, &1, &1);
+        assert_eq!(client.get_nonce(&buyer), 2);
         assert_eq!(client.get_quote_balance(&buyer, &quote_asset), 900);
         assert_eq!(client.get_quote_balance(&seller, &quote_asset), 100);
         assert_eq!(client.get_order(&order_id).amount, 9);
@@ -2783,7 +2816,8 @@ mod test {
 
         let admin = Address::generate(&env);
         let buyer = Address::generate(&env);
-        let (_issuer_admin, issuer_id, bond_id, seller) = setup_bond_and_holder(&env, 100_000, 50_000);
+        let (_issuer_admin, issuer_id, bond_id, seller) =
+            setup_bond_and_holder(&env, 100_000, 50_000);
 
         let contract_id = env.register(
             DEXRouter,
@@ -2851,7 +2885,8 @@ mod test {
 
         let admin = Address::generate(&env);
         let buyer = Address::generate(&env);
-        let (_issuer_admin, issuer_id, bond_id, seller) = setup_bond_and_holder(&env, 100_000, 50_000);
+        let (_issuer_admin, issuer_id, bond_id, seller) =
+            setup_bond_and_holder(&env, 100_000, 50_000);
 
         let contract_id = env.register(
             DEXRouter,
@@ -2970,7 +3005,8 @@ mod test {
 
         let admin = Address::generate(&env);
         let buyer = Address::generate(&env);
-        let (_issuer_admin, issuer_id, bond_id, seller) = setup_bond_and_holder(&env, 100_000, 50_000);
+        let (_issuer_admin, issuer_id, bond_id, seller) =
+            setup_bond_and_holder(&env, 100_000, 50_000);
 
         let contract_id = env.register(
             DEXRouter,
@@ -3012,7 +3048,8 @@ mod test {
 
         let admin = Address::generate(&env);
         let buyer = Address::generate(&env);
-        let (_issuer_admin, issuer_id, bond_id, seller) = setup_bond_and_holder(&env, 100_000, 50_000);
+        let (_issuer_admin, issuer_id, bond_id, seller) =
+            setup_bond_and_holder(&env, 100_000, 50_000);
         let contract_id = env.register(
             DEXRouter,
             (admin.clone(), issuer_id, Address::generate(&env)),

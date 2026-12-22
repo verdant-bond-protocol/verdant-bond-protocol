@@ -53,18 +53,8 @@ export interface InputLimitViolation {
 export function checkInputLimits(value: unknown, overrides: Partial<InputLimits> = {}): InputLimitViolation | null {
   const limits: InputLimits = { ...DEFAULT_INPUT_LIMITS, ...overrides };
 
-  let serialized: string | undefined;
-  try {
-    serialized = JSON.stringify(value);
-  } catch {
-    return { code: 'unserializable', path: '$', limit: 0, actual: 0 };
-  }
-  const bytes = serialized === undefined ? 0 : Buffer.byteLength(serialized, 'utf8');
-  if (bytes > limits.maxBytes) {
-    return { code: 'payload_too_large', path: '$', limit: limits.maxBytes, actual: bytes };
-  }
-
   const stack: Array<{ node: unknown; path: string; depth: number }> = [{ node: value, path: '$', depth: 0 }];
+  const seen = new Set<object>();
   let nodes = 0;
   while (stack.length > 0) {
     const { node, path, depth } = stack.pop() as { node: unknown; path: string; depth: number };
@@ -74,6 +64,12 @@ export function checkInputLimits(value: unknown, overrides: Partial<InputLimits>
     }
     if (depth > limits.maxDepth) {
       return { code: 'too_deep', path, limit: limits.maxDepth, actual: depth };
+    }
+    if (typeof node === 'object' && node !== null) {
+      if (seen.has(node)) {
+        return { code: 'unserializable', path, limit: 0, actual: 0 };
+      }
+      seen.add(node);
     }
     if (typeof node === 'string') {
       if (node.length > limits.maxStringLength) {
@@ -97,6 +93,17 @@ export function checkInputLimits(value: unknown, overrides: Partial<InputLimits>
         stack.push({ node: (node as Record<string, unknown>)[key], path: `${path}.${key}`, depth: depth + 1 });
       }
     }
+  }
+
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    return { code: 'unserializable', path: '$', limit: 0, actual: 0 };
+  }
+  const bytes = serialized === undefined ? 0 : Buffer.byteLength(serialized, 'utf8');
+  if (bytes > limits.maxBytes) {
+    return { code: 'payload_too_large', path: '$', limit: limits.maxBytes, actual: bytes };
   }
   return null;
 }

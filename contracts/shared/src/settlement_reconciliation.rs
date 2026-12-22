@@ -58,12 +58,7 @@ impl SettlementReconciler {
     }
 
     /// Record a new payout attempt.
-    pub fn record_payout(
-        &mut self,
-        env: &Env,
-        recipient: &Address,
-        amount: i128,
-    ) -> u64 {
+    pub fn record_payout(&mut self, env: &Env, recipient: &Address, amount: i128) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let record = PayoutRecord {
@@ -82,13 +77,10 @@ impl SettlementReconciler {
     }
 
     /// Mark a payout as succeeded.
-    pub fn mark_succeeded(
-        &mut self,
-        env: &Env,
-        id: u64,
-        tx_hash: soroban_sdk::Bytes,
-    ) -> bool {
-        let Some(mut record) = self.records.get(id) else { return false };
+    pub fn mark_succeeded(&mut self, env: &Env, id: u64, tx_hash: soroban_sdk::Bytes) -> bool {
+        let Some(mut record) = self.records.get(id) else {
+            return false;
+        };
         record.status = PayoutStatus::Succeeded;
         record.tx_hash = Some(tx_hash);
         record.updated_at = env.ledger().timestamp();
@@ -98,13 +90,10 @@ impl SettlementReconciler {
     }
 
     /// Mark a payout as failed with an error message.
-    pub fn mark_failed(
-        &mut self,
-        env: &Env,
-        id: u64,
-        error: &str,
-    ) -> bool {
-        let Some(mut record) = self.records.get(id) else { return false };
+    pub fn mark_failed(&mut self, env: &Env, id: u64, error: &str) -> bool {
+        let Some(mut record) = self.records.get(id) else {
+            return false;
+        };
         record.status = PayoutStatus::Failed;
         record.updated_at = env.ledger().timestamp();
         record.last_error = Some(soroban_sdk::String::from_str(env, error));
@@ -114,7 +103,9 @@ impl SettlementReconciler {
 
     /// Mark a payout for retry (after a failure).
     pub fn mark_retry(&mut self, env: &Env, id: u64) -> bool {
-        let Some(mut record) = self.records.get(id) else { return false };
+        let Some(mut record) = self.records.get(id) else {
+            return false;
+        };
         record.status = PayoutStatus::Retried;
         record.attempt_count += 1;
         record.updated_at = env.ledger().timestamp();

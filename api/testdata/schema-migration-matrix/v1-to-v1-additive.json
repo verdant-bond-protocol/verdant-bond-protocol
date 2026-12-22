@@ -1,0 +1,20 @@
+{
+  "baseline": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" },
+      "HolderBalance(1, addr)": { "constructor": "HolderBalance", "xdr_hex": "0001ccdd" }
+    }
+  },
+  "baselineVersion": 1,
+  "candidate": {
+    "bond-issuer": {
+      "BondConfig(1)": { "constructor": "BondConfig", "xdr_hex": "0001aabb" },
+      "HolderBalance(1, addr)": { "constructor": "HolderBalance", "xdr_hex": "0001ccdd" },
+      "BondMetadataUri(1)": { "constructor": "BondMetadataUri", "xdr_hex": "0001eeff" }
+    }
+  },
+  "candidateVersions": {
+    "bond-issuer": 1
+  },
+  "suiteVersion": 1
+}

@@ -56,9 +56,13 @@ The system operates across a dual-layer architecture:
 
 - **Idempotency Under Same Severity**:
   - If a subsequent scan or worker evaluation evaluates an existing deficit under the same severity tier, the service updates the existing alert record, increments `retryCount`, refreshes financial amounts, and records a `RETRIED` audit entry without creating duplicate alert IDs.
-  - High-frequency notifications are suppressed/deduplicated via deterministic event IDs (`liability-alert-${bondId}-${alertId}-retry-${retryCount}`).
+  - Retries never notify. Each alert record pages exactly once, with the stable event ID `liability-alert-${bondId}-${alertId}`, so the notification service also drops any duplicate delivery of the same breach (#782). Previously the event ID included `retryCount`, which made every periodic re-evaluation a fresh page.
 - **Severity Escalation**:
   - If a deficit worsens across severity tiers (e.g. `WARNING` $\to$ `CRITICAL_DEFICIT`), the prior alert is superseded and marked `RESOLVED` (`ESCALATED` audit action), and a new alert is generated with elevated urgency.
+- **Severity De-escalation** (#782):
+  - If the deficit narrows into a milder tier (e.g. `CRITICAL_DEFICIT` $\to$ `WARNING`) while still in breach, the same alert is updated in place with a `DEESCALATED` audit entry. Any operator acknowledgment is kept and no notification is sent, since nothing got worse.
+- **Recurrence**:
+  - A breach that reappears after auto-resolution is a new incident: a new alert ID and one new page.
 
 ### 4. Authorization Path
 
@@ -70,6 +74,16 @@ The system operates across a dual-layer architecture:
   - Verifies and applies reserve replenishment capital $\ge \text{shortfall}$.
   - Marks status as `RESOLVED`, sets `resolvedAt`, and clears bond active alert state.
 
+### 5. Breach source and ops dashboard (#782)
+
+- **On-chain coverage**: `evaluateRedemptionCoverage(bondId, { totalPrincipalDue, fundedAmount })` maps the bond-issuer contract's `redemption_coverage` view (principal due across all holders vs. the funded redemption pool) onto `evaluateFunding`. An alert fires exactly when the contract reports a non-zero shortfall; non-integer or negative amounts are rejected without changing state.
+- **Breach boundary**: an alert fires when reserves are strictly below liabilities (one stroop is enough) and never when reserves are equal to or above liabilities. Tier thresholds are inclusive: coverage $\le$ threshold falls into the worse tier.
+- **Dashboard**: `GET /ops/dashboard` now has a `reserves` indicator built from `getBreachSummary()`:
+  - `healthy`: no open breach;
+  - `degraded`: only `WARNING` breaches, or breaches that have been acknowledged;
+  - `unhealthy`: an unacknowledged `CRITICAL_DEFICIT` / `EMERGENCY_INSOLVENCY` breach, or the alert store could not be read.
+  Every open alert is listed in `unresolvedExceptions` (source `reserves/liability_coverage`), worst first. If the alert service is not wired in, the indicator reports `degraded` / "not configured" instead of a false `healthy`.
+
 ---
 
 ## Operational Edge Cases & Failure Modes
@@ -79,7 +93,9 @@ The system operates across a dual-layer architecture:
 | **Partial Replenishment** | Treasury deposits capital insufficient to eliminate the entire shortfall. | Resolution call rejected with `InsufficientReplenishment`. Alert remains `ACTIVE` or `ACKNOWLEDGED` with shortfall decremented upon next periodic evaluation. |
 | **Rapid Market Liability Spike** | Large coupon accrual or penalty assessment deepens deficit within a block. | Alert severity dynamically escalates to `CRITICAL_DEFICIT` or `EMERGENCY_INSOLVENCY`, triggering emergency notification broadcasts. |
 | **Redis Connectivity Interruption** | Network partition or Redis restart during active monitoring. | Service automatically falls back to in-memory state; subsequent reconciliation restores Redis keys once reconnected. |
-| **Notification Engine Throttling** | Multiple retries within short time window could flood administrator inboxes. | Notifications use deterministic `eventId` deduplication, ensuring mandatory delivery without notification spam. |
+| **Notification Engine Throttling** | Multiple retries within short time window could flood administrator inboxes. | Retries do not notify; one page per alert record, with a stable `eventId` so duplicate deliveries are dropped. |
+| **Notification Outage** | `NotificationsService` throws. | The error is logged; the alert is still recorded and shown on the ops dashboard. |
+| **Deficit Narrows but Persists** | Partial top-up moves coverage into a milder tier. | Alert de-escalates in place, keeping its acknowledgment; no new page. |
 | **Zero Liabilities State** | Bond has zero subscriptions or has concluded all obligations. | Evaluator treats 0 liabilities as fully adequate (coverage 10000 bps) and auto-resolves any residual alerts. |
 
 ---

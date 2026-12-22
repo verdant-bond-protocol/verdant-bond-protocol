@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { RepairJob } from './repair-tool.interface';
+import { orphanRepairJob } from './orphan-repair.job';
 
 interface HolderRecord {
   address: string;
@@ -71,4 +72,5 @@ export const holderDedupeJob: RepairJobFactory = (flags) => {
 
 export const DEFAULT_REPAIR_JOBS: Record<string, RepairJobFactory> = {
   'holders:dedupe': holderDedupeJob,
+  'orphans:repair': orphanRepairJob,
 };
