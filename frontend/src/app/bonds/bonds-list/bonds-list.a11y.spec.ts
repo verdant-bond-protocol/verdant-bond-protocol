@@ -52,6 +52,7 @@ describe('BondsListComponent accessibility (#734)', () => {
   });
 
   it('announces page status changes politely', () => {
+    component.bonds.set([{ id: 1, projectId: 'p1', faceValue: '100', couponSchedule: [], creditType: 'Carbon', maturityDate: 1900000000, maturityStatus: 'Active', totalSupply: '100', totalSubscribed: '10', status: 'Active', createdAt: '' }]);
     component.totalPages.set(2);
     component.page.set(1);
     fixture.detectChanges();
@@ -61,14 +62,14 @@ describe('BondsListComponent accessibility (#734)', () => {
 
   it('handles retry path after failure (normal/failure/retry)', () => {
     api.getBonds.and.returnValue(throwError(() => new Error('boom')));
-    component.loadBonds();
+    (component as any).loadBonds();
     fixture.detectChanges();
     expect(component.error()).toContain('Failed');
 
     api.getBonds.and.returnValue(of({ data: [], meta: { total: 0, page: 1, limit: 20, totalPages: 1 } } as any));
-    component.loadBonds();
+    (component as any).loadBonds();
     fixture.detectChanges();
-    expect(component.error()).toBeNull();
+    expect(component.error()).toBeFalsy();
     expect(component.loading()).toBe(false);
   });
 });

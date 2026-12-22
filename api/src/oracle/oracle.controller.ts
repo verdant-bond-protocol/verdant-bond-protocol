@@ -34,7 +34,11 @@ import { OracleIncident } from './interfaces/oracle-incident.interface';
 import { OracleIncidentRepository } from './oracle-incident.repository';
 import { PaginatedResponse } from '../common/dto/pagination.dto';
 import { DisputeEvidenceBundle } from './interfaces/dispute-bundle.interface';
-import { HistoricalOracleCorrectionDto } from './dto/historical-correction.dto';
+import {
+  HistoricalOracleCorrectionDto,
+  RetryCorrectionDto,
+  ReverseCorrectionDto,
+} from './dto/historical-correction.dto';
 import {
   HistoricalCorrectionRecord,
   HistoricalCorrectionResponse,
@@ -141,6 +145,46 @@ export class OracleController {
     const actorAddress =
       req.user?.walletAddress || req.headers['x-wallet-address'] || 'system:admin';
     return this.oracleService.submitHistoricalCorrection(dto, actorAddress);
+  }
+
+  /**
+   * Retry outstanding true-up legs, or attach targets to a PENDING_TARGETS
+   * correction (#607). Applied legs are never resubmitted.
+   */
+  @Post('reports/:reportId/corrections/:correctionId/retry')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  @RequireIntent('oracle_correction', 'reportId')
+  @HttpCode(HttpStatus.OK)
+  async retryCorrectionTrueUp(
+    @Param('reportId', ParseIntPipe) reportId: number,
+    @Param('correctionId') correctionId: string,
+    @Body() dto: RetryCorrectionDto,
+    @Req() req: any,
+  ): Promise<HistoricalCorrectionResponse> {
+    return this.oracleService.retryCorrectionTrueUp(
+      reportId,
+      correctionId,
+      req.user?.walletAddress,
+      dto?.trueUpTargets,
+    );
+  }
+
+  /**
+   * Reverse the latest correction with a compensating record (#607).
+   */
+  @Post('reports/:reportId/corrections/:correctionId/reverse')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  @RequireIntent('oracle_correction', 'reportId')
+  @HttpCode(HttpStatus.OK)
+  async reverseCorrection(
+    @Param('reportId', ParseIntPipe) reportId: number,
+    @Param('correctionId') correctionId: string,
+    @Body() dto: ReverseCorrectionDto,
+    @Req() req: any,
+  ): Promise<HistoricalCorrectionResponse> {
+    return this.oracleService.reverseCorrection(reportId, correctionId, req.user?.walletAddress, dto.reason);
   }
 
   /**

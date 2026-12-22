@@ -4,6 +4,7 @@ import { OracleController } from './oracle.controller';
 import { OracleService } from './oracle.service';
 import { OracleMonitoringService } from './oracle.monitoring.service';
 import { OracleIncidentRepository } from './oracle-incident.repository';
+import { CircuitBreakerService } from './circuit-breaker.service';
 import { buildControllerApp } from '../test/controller-guard.harness';
 import { autoMock, TestRole } from '../test/guard-role-mocks';
 
@@ -22,6 +23,7 @@ describe('OracleController authorization (behavioral)', () => {
       { provide: OracleService, useValue: mockOracleService },
       { provide: OracleMonitoringService, useValue: mockMonitoringService },
       { provide: OracleIncidentRepository, useValue: mockIncidents },
+      { provide: CircuitBreakerService, useValue: autoMock(CircuitBreakerService) },
     ]);
     oracleService = app.get(OracleService) as jest.Mocked<OracleService>;
     monitoringService = app.get(OracleMonitoringService) as jest.Mocked<OracleMonitoringService>;

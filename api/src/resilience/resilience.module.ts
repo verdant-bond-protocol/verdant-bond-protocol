@@ -4,6 +4,8 @@ import { StatusModule } from '../status/status.module';
 import { PermissionDiffService } from '../auth/permission-diff.service';
 import { WorkflowResilienceService } from './workflow-resilience.service';
 import { DependencyFallbackService } from './dependency-fallback.service';
+import { DependencyOutageRecoveryService } from './dependency-outage-recovery.service';
+import { DependencyOutageController } from './dependency-outage.controller';
 
 /**
  * A single cohesive slice over the existing Failures, Status and RBAC
@@ -12,7 +14,17 @@ import { DependencyFallbackService } from './dependency-fallback.service';
  */
 @Module({
   imports: [FailuresModule, StatusModule],
-  providers: [WorkflowResilienceService, PermissionDiffService, DependencyFallbackService],
-  exports: [WorkflowResilienceService, DependencyFallbackService],
+  controllers: [DependencyOutageController],
+  providers: [
+    WorkflowResilienceService,
+    PermissionDiffService,
+    DependencyFallbackService,
+    DependencyOutageRecoveryService,
+  ],
+  exports: [
+    WorkflowResilienceService,
+    DependencyFallbackService,
+    DependencyOutageRecoveryService,
+  ],
 })
 export class ResilienceModule {}

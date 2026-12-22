@@ -9,7 +9,10 @@ describe('walletAuthGuard', () => {
   function setup(sessionReady: boolean) {
     TestBed.configureTestingModule({
       providers: [
-        { provide: AuthService, useValue: { sessionReady: () => sessionReady } },
+        {
+          provide: AuthService,
+          useValue: { sessionReady: () => sessionReady, isAuthenticated: () => sessionReady },
+        },
       ],
     });
     router = TestBed.inject(Router);

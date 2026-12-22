@@ -101,7 +101,7 @@ class SubmissionProcessor {
     idempotencyKey: string,
     userId: string,
     data: any,
-    expectedVersion: number = 0,
+    expectedVersion?: number,
   ): Promise<{ success: boolean; result?: any; error?: string; isDuplicate?: boolean }> {
     // Check for duplicate submission
     if (this.submissions.has(idempotencyKey)) {
@@ -115,7 +115,7 @@ class SubmissionProcessor {
 
     // Check version staleness
     const currentVersion = this.redis.getVersion(`${userId}:version`);
-    if (expectedVersion > 0 && expectedVersion < currentVersion) {
+    if (expectedVersion !== undefined && expectedVersion < currentVersion) {
       return {
         success: false,
         error: 'STALE_VERSION',
@@ -127,12 +127,18 @@ class SubmissionProcessor {
     const acquired = await this.redis.acquireLock(lockKey, 5000);
 
     if (!acquired) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      const completed = this.submissions.get(idempotencyKey);
+      if (completed) {
+        return { success: true, result: completed.result, isDuplicate: true };
+      }
       return { success: false, error: 'LOCK_TIMEOUT' };
     }
 
     try {
       // Simulate processing
       const result = {
+        idempotencyKey,
         userId,
         dataHash: this.hashData(data),
         timestamp: Date.now(),
@@ -153,7 +159,10 @@ class SubmissionProcessor {
   }
 
   private hashData(data: any): string {
-    return JSON.stringify(data).split('').reduce((h, c) => ((h << 5) - h + c.charCodeAt(0)) | 0, 0).toString(36);
+    return JSON.stringify(data, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))
+      .split('')
+      .reduce((h, c) => ((h << 5) - h + c.charCodeAt(0)) | 0, 0)
+      .toString(36);
   }
 
   getSubmission(idempotencyKey: string) {

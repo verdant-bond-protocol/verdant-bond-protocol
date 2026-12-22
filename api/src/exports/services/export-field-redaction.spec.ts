@@ -124,11 +124,12 @@ describe('export field redaction (#506)', () => {
         'data.internalRiskScore': { strategy: 'mask', count: 3 },
         'data.complianceNotes': { strategy: 'mask', count: 3 },
         'data.privateKey': { strategy: 'strip', count: 3 },
+        'data.rawKycDocument': { strategy: 'strip', count: 3 },
         'data.wallet.signingSeed': { strategy: 'strip', count: 3 },
         'data.wallet.NONCE': { strategy: 'strip', count: 3 },
         'data.beneficiaries[].passportNumber': { strategy: 'partial', count: 3 },
       });
-      expect(result.redaction!.totalRedactions).toBe(24);
+      expect(result.redaction!.totalRedactions).toBe(27);
     });
   });
 

@@ -228,9 +228,29 @@ export class KycService {
       await this.writeThroughCache(result.record);
       this.eligibilityCache?.onKycStatusChanged(
         address,
-        (result.entry as KycAuditEntry).fromStatus ?? null,
-        result.record.status,
+        `kyc:transition_failed->${toStatus}`,
+        null,
+        toStatus,
       );
+      throw err;
+    }
+
+    if (result.isNew || (result.entry as KycAuditEntry).id) {
+      try {
+        await this.invalidateCache(address);
+        await this.writeThroughCache(result.record);
+      } finally {
+        // Runs after the Redis refresh, and also when Redis fails: a Redis
+        // outage must not leave a stale "eligible" decision cached after a
+        // committed KYC change, and any lookup that read the old Redis record
+        // in the meantime started on the old generation, so its write is
+        // discarded (#783).
+        this.eligibilityCache?.onKycStatusChanged(
+          address,
+          (result.entry as KycAuditEntry).fromStatus ?? null,
+          result.record.status,
+        );
+      }
     }
     return result;
   }

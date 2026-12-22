@@ -48,10 +48,21 @@ import { CouponBacktestService, PerformanceDataset, BacktestReport } from './cou
 import { MaturedBondArchivalService, ArchiveBondDto, RestoreBondDto, ArchivalResult, RestoreResult, BondRestoreVerificationReport } from './matured-bond-archival.service';
 import { Optional } from '@nestjs/common';
 import {
+  PreDistributionReserveAlertService,
+  PreDistributionCheckResult,
+} from './pre-distribution-reserve-alert.service';
+import {
   SubscriptionCancellationService,
   CancelSubscriptionDto,
   SubscriptionCancellationReceipt,
 } from './subscription-cancellation.service';
+import {
+  HolderDistributionBudgetService,
+  HolderDistributionBudgetPolicy,
+  HolderDistributionBudgetSnapshot,
+} from './holder-distribution-budget.service';
+import { MaturityPreviewService } from './maturity-preview.service';
+import { MaturityPreview } from './maturity-preview';
 
 @ApiTags('bonds')
 @ApiBearerAuth()
@@ -63,6 +74,9 @@ export class BondsController {
     private readonly backtestService: CouponBacktestService,
     @Optional() private readonly archivalService?: MaturedBondArchivalService,
     @Optional() private readonly cancellationService?: SubscriptionCancellationService,
+    @Optional() private readonly preDistributionAlerts?: PreDistributionReserveAlertService,
+    @Optional() private readonly distributionBudget?: HolderDistributionBudgetService,
+    @Optional() private readonly maturityPreviewService?: MaturityPreviewService,
   ) {}
 
   @Post()
@@ -207,6 +221,75 @@ export class BondsController {
     return this.bondsService.getCouponBatchStatus(id, periodIndex);
   }
 
+  /**
+   * Query active holder distribution performance budget and recent run telemetry (#777).
+   */
+  @Get(':id/distribution-budget')
+  @UseGuards(JwtAuthGuard)
+  async getDistributionBudget(
+    @Param('id', ParseIntPipe) id: number,
+  ): Promise<HolderDistributionBudgetSnapshot> {
+    if (!this.distributionBudget) {
+      throw new NotFoundException('HolderDistributionBudgetService is not available');
+    }
+    return this.distributionBudget.getBudgetSnapshot(id);
+  }
+
+  /**
+   * Override per-bond holder distribution performance budget (#777).
+   * Restricted to maintainer/admin roles; bounds validated against hard protocol caps.
+   */
+  @Post(':id/distribution-budget')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @RequireIntent('override_distribution_budget')
+  @HttpCode(HttpStatus.OK)
+  async overrideDistributionBudget(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: Partial<HolderDistributionBudgetPolicy> & { reason?: string },
+    @Req() req: any,
+  ): Promise<HolderDistributionBudgetPolicy> {
+    if (!this.distributionBudget) {
+      throw new NotFoundException('HolderDistributionBudgetService is not available');
+    }
+    const { reason, ...patch } = body ?? {};
+    return this.distributionBudget.overrideBudget(
+      {
+        actorId: req.user?.walletAddress || req.user?.sub || '',
+        role: req.user?.role || (req.user?.isAdmin ? 'admin' : ''),
+      },
+      id,
+      patch,
+      reason,
+    );
+  }
+
+  /**
+   * Roll back a per-bond holder distribution performance budget override to protocol defaults (#777).
+   */
+  @Post(':id/distribution-budget/reset')
+  @UseGuards(JwtAuthGuard, PermissionsGuard, IntentGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @RequireIntent('reset_distribution_budget')
+  @HttpCode(HttpStatus.OK)
+  async resetDistributionBudget(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { reason?: string },
+    @Req() req: any,
+  ): Promise<HolderDistributionBudgetPolicy> {
+    if (!this.distributionBudget) {
+      throw new NotFoundException('HolderDistributionBudgetService is not available');
+    }
+    return this.distributionBudget.resetBudgetOverride(
+      {
+        actorId: req.user?.walletAddress || req.user?.sub || '',
+        role: req.user?.role || (req.user?.isAdmin ? 'admin' : ''),
+      },
+      id,
+      body?.reason,
+    );
+  }
+
 
   @Post(':id/claim')
   @UseGuards(JwtAuthGuard, KycGuard)
@@ -233,6 +316,31 @@ export class BondsController {
     @Query('amount') amount: number,
   ): Promise<{remaining_supply: number; requested_amount: number; expected_failure: string | null}> {
     return this.bondsService.previewSubscribe(id, amount);
+  }
+
+  /**
+   * Maturity preview (#608): principal payout and accrued (distributed,
+   * unclaimed) coupon credits for a holder, plus redemption blockers.
+   * Read-only. `holder` defaults to the caller; previewing another holder
+   * requires export_bond.
+   */
+  @Get(':id/maturity-preview')
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'no-store')
+  async getMaturityPreview(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+    @Query('holder') holder?: string,
+    @Query('amount') amount?: string,
+  ): Promise<MaturityPreview> {
+    if (!this.maturityPreviewService) {
+      throw new NotFoundException('MaturityPreviewService is not available');
+    }
+    return this.maturityPreviewService.preview(
+      id,
+      { holder: holder ?? req.user?.walletAddress, amount },
+      req.user,
+    );
   }
 
   @Get(':id/claimable-credits')
@@ -413,6 +521,67 @@ export class BondsController {
     }
     return this.archivalService.getArchivalLifecycle(id);
   }
+
+  @Post(':id/reserve-alert/pre-distribution')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @HttpCode(HttpStatus.OK)
+  async evaluatePreDistributionReserve(
+    @Param('id', ParseIntPipe) id: number,
+    @Body()
+    body: {
+      periodIndex: number;
+      scheduledAt: string | number;
+      requiredAmount: string;
+      availableReserves: string;
+      leadTimeSeconds?: number;
+      reason?: string;
+    },
+  ): Promise<PreDistributionCheckResult> {
+    if (!this.preDistributionAlerts) {
+      throw new NotFoundException('PreDistributionReserveAlertService is not available');
+    }
+    return this.preDistributionAlerts.evaluateScheduledDistribution({
+      bondId: id,
+      periodIndex: body.periodIndex,
+      scheduledAt: body.scheduledAt,
+      requiredAmount: BigInt(body.requiredAmount),
+      availableReserves: BigInt(body.availableReserves),
+      leadTimeSeconds: body.leadTimeSeconds,
+      reason: body.reason,
+    });
+  }
+
+  @Get(':id/reserve-alert/pre-distribution')
+  @UseGuards(JwtAuthGuard)
+  async getPreDistributionReserveReadiness(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('periodIndex', ParseIntPipe) periodIndex: number,
+  ): Promise<PreDistributionCheckResult | null> {
+    if (!this.preDistributionAlerts) {
+      throw new NotFoundException('PreDistributionReserveAlertService is not available');
+    }
+    return this.preDistributionAlerts.getReadiness(id, periodIndex);
+  }
+
+  @Post(':id/reserve-alert/override')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.DISTRIBUTE_COUPON)
+  @HttpCode(HttpStatus.OK)
+  async approvePreDistributionOverride(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { periodIndex: number; role?: string; reason: string },
+    @Req() req: any,
+  ): Promise<PreDistributionCheckResult> {
+    if (!this.preDistributionAlerts) {
+      throw new NotFoundException('PreDistributionReserveAlertService is not available');
+    }
+    const actor = req.user?.walletAddress ?? req.user?.sub ?? 'operator';
+    const role = body.role ?? req.user?.role ?? 'admin';
+    return this.preDistributionAlerts.approveDeficitOverride(id, body.periodIndex, {
+      actor,
+      role,
+      reason: body.reason,
+    });
+  }
 }
-
-

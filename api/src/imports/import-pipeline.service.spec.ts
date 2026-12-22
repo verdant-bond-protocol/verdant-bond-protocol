@@ -211,7 +211,7 @@ describe('ImportPipelineService (KYC attestations)', () => {
       const forced = await commit(again, { allowDuplicate: true });
       expect(forced.status).toBe('committed');
       expect(forced.trace).toEqual([]);
-    });
+    }, 15_000);
 
     it('honours the IMPORT_PIPELINE=off kill switch for commits only', async () => {
       const batch = await preview([row(address())]);

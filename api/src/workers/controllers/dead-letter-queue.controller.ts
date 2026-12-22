@@ -5,12 +5,16 @@ import {
   Param,
   Body,
   Query,
+  Req,
   UseGuards,
   Logger,
 } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
+import { AuthenticatedRequest } from '../../common/interfaces/authenticated-request.interface';
 import { DeadLetterQueueService } from '../services/dead-letter-queue.service';
 import {
+  DeadLetterActor,
+  DeadLetterBatchInspectFilter,
   DeadLetterPageOptions,
   DeadLetterRetryRequest,
 } from '../interfaces/dead-letter-queue.interface';
@@ -33,11 +37,11 @@ export class DeadLetterQueueController {
     @Query('endDate') endDate?: string,
   ) {
     const options: DeadLetterPageOptions = {
-      offset: Math.max(0, offset),
-      limit: Math.min(limit, 500),
+      offset: Math.max(0, Number(offset) || 0),
+      limit: Math.min(Math.max(1, Number(limit) || 50), 500),
       jobType,
       correlationId,
-      status: status as any,
+      status: status as DeadLetterPageOptions['status'],
       startDate: startDate ? new Date(startDate) : undefined,
       endDate: endDate ? new Date(endDate) : undefined,
     };
@@ -45,37 +49,37 @@ export class DeadLetterQueueController {
     return this.dlqService.listDeadLetters(options);
   }
 
-  @Post('/:jobId/inspect')
-  async inspectEntry(@Param('jobId') jobId: string) {
-    this.logger.log(`Inspecting dead-letter entry: ${jobId}`);
-    // In a real implementation, would look up the entry first
+  @Get('/stats')
+  async getStats() {
     return {
-      message: 'Inspection queued',
-      jobId,
+      ...this.dlqService.getStats(),
+      timestamp: new Date(),
     };
+  }
+
+  @Post('/inspect/batch')
+  async batchInspect(
+    @Body() filter: DeadLetterBatchInspectFilter,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.dlqService.batchInspect(filter ?? {}, this.actorFrom(req));
+  }
+
+  @Post('/retry/dry-run')
+  async dryRunRetry(
+    @Body() request: DeadLetterRetryRequest,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.dlqService.dryRunRetry(request, this.actorFrom(req));
   }
 
   @Post('/retry')
-  async retryEntries(@Body() request: DeadLetterRetryRequest) {
-    this.logger.log(
-      `Retrying ${request.jobIds.length} dead-letter entries`,
-      request,
-    );
-    return this.dlqService.retryEntries(request);
-  }
-
-  @Post('/:jobId/retry')
-  async retrySingleEntry(
-    @Param('jobId') jobId: string,
-    @Body() body?: { force?: boolean; remediation?: Record<string, any> },
+  async retryEntries(
+    @Body() request: DeadLetterRetryRequest,
+    @Req() req: AuthenticatedRequest,
   ) {
-    const request: DeadLetterRetryRequest = {
-      jobIds: [jobId],
-      force: body?.force,
-      remediationDetails: body?.remediation,
-    };
-    const results = await this.dlqService.retryEntries(request);
-    return results[0];
+    this.logger.log(`Retrying ${request.jobIds.length} dead-letter entries`);
+    return this.dlqService.retryEntries(request, this.actorFrom(req));
   }
 
   @Get('/:correlationId/trace')
@@ -88,16 +92,44 @@ export class DeadLetterQueueController {
     });
   }
 
-  @Get('/stats')
-  async getStats() {
-    const page = await this.dlqService.listDeadLetters({
-      offset: 0,
-      limit: 1,
-    });
+  @Get('/:jobId')
+  async getEntry(
+    @Param('jobId') jobId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.dlqService.getEntryByJobId(jobId, this.actorFrom(req));
+  }
 
+  @Post('/:jobId/inspect')
+  async inspectEntry(
+    @Param('jobId') jobId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    this.logger.log(`Inspecting dead-letter entry: ${jobId}`);
+    return this.dlqService.inspectByJobId(jobId, this.actorFrom(req));
+  }
+
+  @Post('/:jobId/retry')
+  async retrySingleEntry(
+    @Param('jobId') jobId: string,
+    @Body() body: { force?: boolean; dryRun?: boolean; remediation?: Record<string, any> } = {},
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const request: DeadLetterRetryRequest = {
+      jobIds: [jobId],
+      force: body?.force,
+      dryRun: body?.dryRun,
+      remediationDetails: body?.remediation,
+    };
+    const results = await this.dlqService.retryEntries(request, this.actorFrom(req));
+    return results[0];
+  }
+
+  private actorFrom(req: AuthenticatedRequest): DeadLetterActor {
     return {
-      totalDeadLetters: page.total,
-      timestamp: new Date(),
+      id: req.user?.walletAddress ?? 'anonymous',
+      roles: req.user?.roles,
+      permissions: req.user?.permissions,
     };
   }
 }

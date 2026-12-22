@@ -268,7 +268,7 @@ export class BondLifecycleAuditBundleService {
         stage: classifyStage(`${entry.entityType} ${entry.action}`),
         path,
         action: entry.action.slice(0, 200),
-        outcome: (path === 'failure' ? 'rejected' : path === 'retry' ? 'observed' : rejected ? 'rejected' : 'applied') as const,
+        outcome: (path === 'failure' ? 'rejected' : path === 'retry' ? 'observed' : rejected ? 'rejected' : 'applied') as 'applied' | 'rejected' | 'observed',
         dedupeKey: `audit:${entry.entityType}:${entry.entityId}:${entry.sequence}`.slice(0, 200),
         actorDigest: hexDigest(entry.actor, pepper),
         auditSequence: entry.sequence,

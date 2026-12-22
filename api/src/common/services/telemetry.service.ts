@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 
 export interface TelemetryFields {
   operation: string;
@@ -109,7 +109,7 @@ export class TelemetryService {
     activeLabelsByMetric: {},
   };
 
-  constructor(config: TelemetryConfig = {}) {
+  constructor(@Optional() config: TelemetryConfig = {}) {
     this.maxLabelCardinality = config.maxLabelCardinality ?? 100;
     this.sampleRateSuccess = config.sampleRateSuccess ?? 1.0;
     this.highVolumeThresholdPerMin = config.highVolumeThresholdPerMin ?? 1000;
@@ -309,6 +309,23 @@ export class TelemetryService {
       }
     }
     return cleaned;
+  }
+
+  recordMetric(
+    name: string,
+    value: number,
+    labels?: Record<string, string | number | boolean>,
+  ): void {
+    this.stats.totalEmitted++;
+    if (labels) {
+      const normalized: Record<string, string> = {};
+      for (const [k, v] of Object.entries(labels)) {
+        normalized[k] = String(v);
+      }
+      this.logger.debug(`metric=${name} value=${value} labels=${JSON.stringify(normalized)}`);
+    } else {
+      this.logger.debug(`metric=${name} value=${value}`);
+    }
   }
 
   getStats(): TelemetryStats {

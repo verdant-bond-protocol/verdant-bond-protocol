@@ -1,0 +1,6 @@
+.git
+**/node_modules
+contracts/target
+api/dist
+frontend/dist
+oracle/dist

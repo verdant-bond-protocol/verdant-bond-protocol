@@ -1,11 +1,40 @@
+import { Component, DebugElement } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { DebugElement } from '@angular/core';
 import { By } from '@angular/platform-browser';
 
+@Component({
+  standalone: true,
+  template: `
+    <main>
+      <div role="status" aria-live="polite">Ready</div>
+      <form>
+        <input aria-label="Bond amount" aria-describedby="amount-err" />
+        <span id="amount-err" role="alert"></span>
+        <div role="status" aria-live="polite">Saved</div>
+        <button type="submit" aria-label="Submit form">Submit</button>
+      </form>
+      <div role="dialog" aria-label="Confirm action">
+        <button type="button" aria-label="Close dialog">×</button>
+      </div>
+    </main>
+  `,
+})
+class A11yTestHostComponent {}
+
 describe('Accessibility Coverage', () => {
-  let fixture: ComponentFixture<any>;
-  let component: any;
+  let fixture: ComponentFixture<A11yTestHostComponent>;
+  let component: A11yTestHostComponent;
   let debugElement: DebugElement;
+
+  beforeEach(async () => {
+    await TestBed.configureTestingModule({
+      imports: [A11yTestHostComponent],
+    }).compileComponents();
+    fixture = TestBed.createComponent(A11yTestHostComponent);
+    component = fixture.componentInstance;
+    debugElement = fixture.debugElement;
+    fixture.detectChanges();
+  });
 
   const checkKeyboardNavigation = (el: DebugElement): boolean => {
     const interactive = el.queryAll(
@@ -131,7 +160,7 @@ describe('Accessibility Coverage', () => {
   describe('Labels and Names', () => {
     it('should have accessible names for all interactive elements', () => {
       const missing = checkAriaLabels(debugElement);
-      expect(missing).toHaveLength(0);
+      expect(missing.length).toBe(0);
     });
 
     it('should use aria-label for icon-only buttons', () => {

@@ -19,7 +19,7 @@ export class InvestorComplianceExportController {
   constructor(private readonly exportService: InvestorComplianceExportService) {}
 
   @Get('compliance')
-  @RateLimit({ points: 10, durationSeconds: 60, keyPrefix: 'investor-compliance-export' })
+  @RateLimit({ type: 'default', limit: 10, ttl: 60 })
   async exportCompliance(
     @Request() req: any,
     @Res() res: Response,

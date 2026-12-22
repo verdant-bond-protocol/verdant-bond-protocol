@@ -6,6 +6,11 @@ import { ContractException } from '../../stellar/contract-errors';
 import { MigrationSafetyService } from '../../migrations/migration-safety.service';
 import { ReleaseReadinessReport } from '../../migrations/release-readiness';
 import { StatusService } from '../status.service';
+import { RecoveryEvidenceService } from '../../release/recovery-evidence.service';
+import { RecoveryEvidenceReport } from '../../release/recovery-evidence';
+import { EVENT_SCHEMA_BASELINE } from '../../common/contracts/event-schema-baseline';
+import { detectSchemaDrift, SchemaDriftReport } from '../../common/contracts/event-schema-drift';
+import { EventSchemaDriftService } from '../../common/contracts/event-schema-drift.service';
 import { scValToNative } from '@stellar/stellar-sdk';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -93,6 +98,8 @@ export class ReleaseGateService {
     private readonly contractService: ContractService,
     @Optional() private readonly migrationSafety?: MigrationSafetyService,
     @Optional() private readonly statusService?: StatusService,
+    @Optional() private readonly recoveryEvidence?: RecoveryEvidenceService,
+    @Optional() private readonly schemaDrift?: EventSchemaDriftService,
   ) {}
 
   /**
@@ -146,6 +153,8 @@ export class ReleaseGateService {
    *  3. Storage key fixture verification (`storage_keys.json`)
    *  4. Database/storage migration readiness & reverse-order rollback plan
    *  5. Protocol pause & dependency operational status
+   *  6. Recovery evidence per release migration: rollback drill + snapshot restore (#688)
+   *  7. Cross-service event schema drift against the committed baseline (#541)
    *
    * Time Complexity: O(C * R + K + M) where C = 7 contracts, R <= 5 retries,
    *   K = storage fixture keys, M = release migrations.
@@ -300,6 +309,98 @@ export class ReleaseGateService {
       }
     }
 
+    // 5. Recovery evidence for every release migration (#688)
+    let recoveryEvidence: RecoveryEvidenceReport | undefined;
+    if (this.recoveryEvidence) {
+      const recStart = Date.now();
+      const releaseIds = [
+        ...new Set(
+          options.releaseMigrationIds ??
+            migrationReadiness?.migrations.map((m) => m.migrationId) ??
+            this.migrationSafety?.getRegisteredIds() ??
+            [],
+        ),
+      ];
+      recoveryEvidence = this.recoveryEvidence.evaluate(releaseIds, this.latestPassingDryRuns(), {
+        maxEvidenceAgeMs: options.maxEvidenceAgeMs,
+      });
+      const recPassed = recoveryEvidence.status === 'READY';
+      const failing = recoveryEvidence.migrations
+        .filter((m) => !m.ready)
+        .map((m) => `${m.migrationId} (${m.checks.filter((c) => !c.passed).map((c) => c.name).join(', ')})`);
+      checks.push({
+        id: 'recovery:evidence',
+        category: 'recovery_evidence',
+        status: recPassed ? 'PASS' : 'FAIL',
+        blocking: true,
+        attempts: 1,
+        durationMs: Date.now() - recStart,
+        detail: recPassed
+          ? releaseIds.length === 0
+            ? 'No migrations in this release; no recovery evidence required'
+            : `Fresh passing rollback drill and snapshot restore evidence for all ${releaseIds.length} release migrations`
+          : `Missing or failing recovery evidence: ${failing.join('; ')}`,
+        remediation: recPassed
+          ? undefined
+          : 'After the latest dry-run of each blocked migration, run the rollback drill (POST /api/v1/recovery/rollback/verify) and the snapshot restore check (npm run verify:snapshot-restore), then submit both via POST /status/release-gate/recovery-evidence',
+      });
+    } else {
+      checks.push({
+        id: 'recovery:evidence',
+        category: 'recovery_evidence',
+        status: 'SKIPPED',
+        blocking: false,
+        attempts: 1,
+        durationMs: 0,
+        detail: 'RecoveryEvidenceService not wired in standalone execution mode',
+      });
+    }
+
+    // 6. Cross-service event schema drift (#541). Pure; always evaluated.
+    const driftStart = Date.now();
+    let eventSchemaDrift: SchemaDriftReport | undefined;
+    try {
+      eventSchemaDrift = this.schemaDrift?.staticReport() ?? detectSchemaDrift(EVENT_SCHEMA_BASELINE);
+      const runtimeNonConforming = this.schemaDrift?.runtimeSummary().nonConforming ?? 0;
+      const status = !eventSchemaDrift.passed
+        ? 'FAIL'
+        : eventSchemaDrift.status !== 'NO_DRIFT' || runtimeNonConforming > 0
+          ? 'WARN'
+          : 'PASS';
+      checks.push({
+        id: 'events:schema-drift',
+        category: 'event_schema',
+        status,
+        blocking: !eventSchemaDrift.passed,
+        attempts: 1,
+        durationMs: Date.now() - driftStart,
+        detail: !eventSchemaDrift.passed
+          ? eventSchemaDrift.violations.map((v) => `${v.eventName}: ${v.detail}`).join('; ')
+          : eventSchemaDrift.status !== 'NO_DRIFT'
+            ? `Versioned ${eventSchemaDrift.status} not yet recorded in the baseline`
+            : runtimeNonConforming > 0
+              ? `Contract map matches baseline; ${runtimeNonConforming} non-conforming event(s) observed at runtime`
+              : 'Event contract map matches the committed baseline',
+        remediation:
+          status === 'PASS'
+            ? undefined
+            : !eventSchemaDrift.passed
+              ? eventSchemaDrift.violations.map((v) => v.remediation).join('; ')
+              : 'Run `npm run schema:drift -- --update-baseline --reason="..."` or inspect GET /status/event-schema-drift',
+      });
+    } catch (err: any) {
+      checks.push({
+        id: 'events:schema-drift',
+        category: 'event_schema',
+        status: 'FAIL',
+        blocking: true,
+        attempts: 1,
+        durationMs: Date.now() - driftStart,
+        detail: `Failed to evaluate event schema drift: ${err?.message ?? String(err)}`,
+        remediation: 'Verify src/common/contracts/event-schema-baseline.ts is present and well-formed',
+      });
+    }
+
     // Build unified rollback plan: contract rollbacks + migration reverse-order steps
     for (const rec of contractEvaluation.rollbackRecommendations) {
       rollbackPlan.push({
@@ -314,6 +415,19 @@ export class ReleaseGateService {
           order: rollbackPlan.length + 1,
           target: `migration:${step.migrationId}`,
           action: step.rollback,
+        });
+      }
+    }
+    // Last resort after migration rollbacks: the verified snapshot (#688).
+    if (recoveryEvidence && this.recoveryEvidence) {
+      for (const migration of [...recoveryEvidence.migrations].reverse()) {
+        const restoreId = migration.checks.find((c) => c.name === 'snapshot-restore-passed' && c.passed)?.evidenceId;
+        if (!restoreId) continue;
+        const restore = this.recoveryEvidence.get(restoreId);
+        rollbackPlan.push({
+          order: rollbackPlan.length + 1,
+          target: `recovery:${migration.migrationId}`,
+          action: `If rollback of ${migration.migrationId} fails, restore the verified snapshot (evidence ${restoreId}${restore?.artifactRef ? `, artifact ${restore.artifactRef}` : ''}, digest ${restore?.reportDigest.slice(0, 12)}…)`,
         });
       }
     }
@@ -378,10 +492,24 @@ export class ReleaseGateService {
       warnings,
       contractEvaluation,
       migrationReadiness,
+      recoveryEvidence,
+      eventSchemaDrift,
       rollbackPlan,
       bypass: bypass.bypassed ? { ...bypass } : undefined,
       auditDigest,
     };
+  }
+
+  /** migrationId -> startedAt of its latest passing dry-run (#688). */
+  private latestPassingDryRuns(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const record of this.migrationSafety?.getHistory() ?? []) {
+      if (!record.dryRunOnly || !record.ok) continue;
+      if (!out[record.migrationId] || record.startedAt > out[record.migrationId]) {
+        out[record.migrationId] = record.startedAt;
+      }
+    }
+    return out;
   }
 
   /**
