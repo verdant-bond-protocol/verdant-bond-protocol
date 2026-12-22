@@ -11,7 +11,15 @@
  *   npm run release:gate -- --json
  *   npm run release:gate -- --readiness
  *   npm run release:gate -- --readiness --retries=2 --json
+ *   npm run release:gate -- --readiness --migrations=mig-001,mig-002 \
+ *       --recovery-evidence=./release-evidence.json            (#688)
+ *
+ * --recovery-evidence points at a JSON array of recovery evidence entries
+ * (RecoveryEvidenceInput + submittedBy). Entries are re-validated; a
+ * malformed file fails the gate. Without the flag the recovery check is
+ * SKIPPED, exactly as before.
  */
+import * as fs from 'fs';
 import 'reflect-metadata';
 import { ConfigService } from '../src/config/config.service';
 import { ContractService } from '../src/stellar/contract.service';
@@ -19,6 +27,7 @@ import { StellarService } from '../src/stellar/stellar.service';
 import { NonceService } from '../src/common/services/nonce.service';
 import { ReleaseGateService } from '../src/status/release-gate/release-gate.service';
 import { ReleaseGateStatus } from '../src/status/release-gate/release-gate.interface';
+import { RecoveryEvidenceService } from '../src/release/recovery-evidence.service';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -26,16 +35,42 @@ async function main(): Promise<void> {
   const isReadiness = args.includes('--readiness');
   const retriesArg = args.find((a) => a.startsWith('--retries='));
   const maxRpcRetries = retriesArg ? Number(retriesArg.split('=')[1]) : 2;
+  const evidencePath = args.find((a) => a.startsWith('--recovery-evidence='))?.split('=')[1];
+  const migrationIds = args
+    .find((a) => a.startsWith('--migrations='))
+    ?.split('=')[1]
+    ?.split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
 
   const configService = new ConfigService();
   const stellarService = new StellarService();
   const contractService = new ContractService(stellarService, {} as any, configService);
-  const releaseGateService = new ReleaseGateService(configService, contractService);
+  let recoveryEvidence: RecoveryEvidenceService | undefined;
+  if (evidencePath) {
+    recoveryEvidence = new RecoveryEvidenceService();
+    try {
+      const entries = JSON.parse(fs.readFileSync(evidencePath, 'utf8'));
+      if (!Array.isArray(entries)) throw new Error('expected a JSON array of evidence entries');
+      recoveryEvidence.importRecords(entries);
+    } catch (err: any) {
+      console.error(`[ERROR] Could not load recovery evidence from ${evidencePath}: ${err?.message ?? err}`);
+      process.exit(1);
+    }
+  }
+  const releaseGateService = new ReleaseGateService(
+    configService,
+    contractService,
+    undefined,
+    undefined,
+    recoveryEvidence,
+  );
 
   if (isReadiness) {
     const report = await releaseGateService.evaluateReadinessGate({
       forceRefresh: true,
       maxRpcRetries: Number.isInteger(maxRpcRetries) ? maxRpcRetries : 2,
+      releaseMigrationIds: migrationIds?.length ? migrationIds : undefined,
     });
     if (isJson) {
       console.log(JSON.stringify(report, null, 2));
