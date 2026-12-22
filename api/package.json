@@ -23,6 +23,7 @@
     "ledger:verify-export": "ts-node scripts/verify-ledger-export.ts",
     "load:cardinality": "ts-node scripts/load/cardinality-burst.ts",
     "release:gate": "ts-node --transpile-only scripts/verify-release-gate.ts",
+    "schema:drift": "ts-node --transpile-only scripts/verify-event-schema-drift.ts",
     "smoke:testnet": "ts-node scripts/testnet-smoke-suite.ts",
     "smoke:release": "ts-node --transpile-only scripts/testnet-smoke-suite.ts --network=mock",
     "migration:storage-compat": "ts-node --transpile-only scripts/verify-storage-migration.ts",
