@@ -1,5 +1,13 @@
-import { Injectable, BadRequestException, ConflictException, UnprocessableEntityException, Optional } from '@nestjs/common';
-import { createHash } from 'crypto';
+import {
+  Injectable,
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  NotFoundException,
+  UnprocessableEntityException,
+  Optional,
+} from '@nestjs/common';
+import { createHash, randomUUID } from 'crypto';
 import { ContractService } from '../stellar/contract.service';
 import { IpfsService } from '../projects/ipfs.service';
 import { NonceService } from '../common/services/nonce.service';
@@ -7,6 +15,17 @@ import { SubmitReportDto } from './dto/submit-report.dto';
 import { ChallengeDto } from './dto/challenge.dto';
 import { RegisterProviderDto } from './dto/register-provider.dto';
 import { HistoricalOracleCorrectionDto } from './dto/historical-correction.dto';
+import {
+  buildLegs,
+  buildReversalLegs,
+  CorrectionWorkflowError,
+  deriveStatus,
+  MAX_LEG_ATTEMPTS,
+  retryableLegs,
+  TrueUpLeg,
+  TrueUpTarget,
+  validateTrueUpTargets,
+} from './correction-workflow';
 import {
   ReportResponse,
   ChallengeResponse,
@@ -811,183 +830,570 @@ async registerProvider(dto: RegisterProviderDto): Promise<ProviderResponse> {
   }
 
   /**
-   * Historical oracle correction workflow with compensating audit events (#461).
-   * Validates correction, records compensating audit chain and ledger events,
-   * coordinates true-up adjustment on-chain if requested, and maintains immutable correction history.
+   * Historical oracle correction workflow with compensating audit events
+   * (#461, reworked as a retryable, reversible workflow in #607).
+   *
+   * The delta is measured against the report's *effective* value (latest
+   * correction), split into per-bond/period true-up legs that sum to it
+   * exactly, and each leg is tracked independently so a partial on-chain
+   * failure is retried without double-posting. See docs/oracle-correction-workflow.md.
    */
   async submitHistoricalCorrection(
     dto: HistoricalOracleCorrectionDto,
     actorAddress: string,
   ): Promise<HistoricalCorrectionResponse> {
-    if (dto.idempotencyKey) {
-      const existing = await this.redis.get(`oracle:correction:idempotency:${dto.idempotencyKey}`);
-      if (existing) {
-        return JSON.parse(existing);
-      }
-    }
-
-    const report = await this.getReport(dto.reportId);
-    if (!report) {
-      throw new BadRequestException(`Report #${dto.reportId} not found`);
-    }
+    this.requireCorrectionActor(actorAddress);
+    const fingerprint = this.correctionFingerprint(dto);
+    const idemKey = dto.idempotencyKey ? `oracle:correction:idempotency:${dto.idempotencyKey}` : undefined;
+    const cached = idemKey ? await this.readIdempotent(idemKey, fingerprint) : undefined;
+    if (cached) return cached;
 
     if (!dto.correctionEvidenceHash || dto.correctionEvidenceHash.trim().length === 0) {
       throw new BadRequestException('Correction evidence hash is required');
     }
-
     if (!dto.reason || dto.reason.trim().length === 0) {
       throw new BadRequestException('Reason is mandatory for historical oracle corrections');
     }
-
-    let originalCarbon: bigint;
-    let correctedCarbon: bigint;
-    try {
-      originalCarbon = BigInt(report.carbonSequestered);
-      correctedCarbon = BigInt(dto.correctedCarbonSequestered);
-    } catch {
-      throw new BadRequestException('Invalid numeric format for carbonSequestered');
+    if (dto.trueUpTargets !== undefined) {
+      this.validateTargetsOrThrow(dto.trueUpTargets);
     }
 
-    const carbonDelta = correctedCarbon - originalCarbon;
-    if (carbonDelta === 0n && dto.correctedBiodiversityScore === undefined) {
-      throw new BadRequestException(
-        'Correction yields no net adjustment: corrected value equals original value',
-      );
-    }
+    return this.withCorrectionLock(dto.reportId, async () => {
+      // Re-check under the lock: a concurrent duplicate may have just finished.
+      const raced = idemKey ? await this.readIdempotent(idemKey, fingerprint) : undefined;
+      if (raced) return raced;
 
-    const correctionId = `corr-${dto.reportId}-${Date.now()}`;
-    const submittedAt = new Date().toISOString();
+      const report = await this.getReport(dto.reportId);
+      if (!report) {
+        throw new BadRequestException(`Report #${dto.reportId} not found`);
+      }
 
-    let auditSequence: number | undefined;
-    if (this.auditService) {
-      const auditResult = await this.auditService.record({
-        entityType: 'oracle-report',
-        entityId: String(dto.reportId),
-        action: 'oracle.historical_correction',
-        actor: actorAddress,
-        reason: dto.reason,
-        before: {
-          carbonSequestered: originalCarbon.toString(),
-          ipfsEvidenceHash: report.ipfsHash,
-          status: report.status,
-        },
-        after: {
-          carbonSequestered: correctedCarbon.toString(),
-          carbonDelta: carbonDelta.toString(),
-          correctionEvidenceHash: dto.correctionEvidenceHash,
-          correctedBiodiversityScore: dto.correctedBiodiversityScore,
-        },
-      });
-      auditSequence = auditResult.record?.sequence;
-    }
-
-    let ledgerSequence: number | undefined;
-    if (this.ledgerService) {
-      const ledgerEntry = await this.ledgerService.appendSafe({
-        type: 'oracle.override',
-        actor: actorAddress,
-        subjectType: 'oracle-report',
-        subjectId: String(dto.reportId),
-        payload: {
-          reportId: dto.reportId,
-          projectId: dto.projectId,
-          originalCarbon: originalCarbon.toString(),
-          correctedCarbon: correctedCarbon.toString(),
-          carbonDelta: carbonDelta.toString(),
-          correctionEvidenceHash: dto.correctionEvidenceHash,
-          reason: dto.reason,
-        },
-      });
-      ledgerSequence = ledgerEntry?.sequence;
-    }
-
-
-    let trueUpSubmitted = false;
-    const bondAdjustments: { bondId: number; periodIndex: number; trueUpAmount: string }[] = [];
-
-    if (dto.compensateBonds !== false && carbonDelta !== 0n) {
+      let reportCarbon: bigint;
+      let correctedCarbon: bigint;
       try {
-        const adminSecret = this.getAdminSecret();
-        const adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
-        const couponEngineAddress = this.configService.getCouponEngineAddress();
+        reportCarbon = BigInt(report.carbonSequestered);
+        correctedCarbon = BigInt(dto.correctedCarbonSequestered);
+      } catch {
+        throw new BadRequestException('Invalid numeric format for carbonSequestered');
+      }
+      if (correctedCarbon < 0n) {
+        throw new BadRequestException('correctedCarbonSequestered cannot be negative');
+      }
 
-        if (couponEngineAddress) {
-          const evidenceBytes = this.toBytes32(dto.correctionEvidenceHash);
-          const bondId = 1;
-          const periodIndex = 0;
-          const nonce = await this.nonceService.next(couponEngineAddress, adminAddress);
+      const history = await this.getHistoricalCorrections(dto.reportId);
+      // #607: chain from the effective value so consecutive corrections do
+      // not double-count. Records before #607 chained from the original.
+      const effectiveCarbon = history.length
+        ? BigInt(history[history.length - 1].correctedCarbonSequestered)
+        : reportCarbon;
+      const carbonDelta = correctedCarbon - effectiveCarbon;
+      if (carbonDelta === 0n && dto.correctedBiodiversityScore === undefined) {
+        throw new BadRequestException(
+          'Correction yields no net adjustment: corrected value equals original value',
+        );
+      }
 
-          await this.contractService.invokeContractMethod(
-            couponEngineAddress,
-            'submit_true_up_adjustment',
-            adminSecret,
-            [
-              Address.fromString(adminAddress).toScVal(),
-              nativeToScVal(BigInt(bondId), { type: 'u64' }),
-              nativeToScVal(periodIndex, { type: 'u32' }),
-              nativeToScVal(carbonDelta, { type: 'i128' }),
-              nativeToScVal('correction', { type: 'symbol' }),
-              evidenceBytes,
-              nativeToScVal(BigInt(nonce), { type: 'u64' }),
-            ],
-            adminAddress,
-          );
-          trueUpSubmitted = true;
-          bondAdjustments.push({
-            bondId,
-            periodIndex,
-            trueUpAmount: carbonDelta.toString(),
+      const correctionId = `corr-${dto.reportId}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+      const submittedAt = new Date().toISOString();
+      const compensate = dto.compensateBonds !== false;
+
+      let auditSequence: number | undefined;
+      if (this.auditService) {
+        const auditResult = await this.auditService.record({
+          entityType: 'oracle-report',
+          entityId: String(dto.reportId),
+          action: 'oracle.historical_correction',
+          actor: actorAddress,
+          reason: dto.reason,
+          before: {
+            carbonSequestered: effectiveCarbon.toString(),
+            reportCarbonSequestered: reportCarbon.toString(),
+            ipfsEvidenceHash: report.ipfsHash,
+            status: report.status,
+          },
+          after: {
+            correctionId,
+            carbonSequestered: correctedCarbon.toString(),
+            carbonDelta: carbonDelta.toString(),
+            correctionEvidenceHash: dto.correctionEvidenceHash,
+            correctedBiodiversityScore: dto.correctedBiodiversityScore,
+            trueUpTargets: dto.trueUpTargets ?? null,
+          },
+        });
+        auditSequence = auditResult.record?.sequence;
+      }
+
+      let ledgerSequence: number | undefined;
+      if (this.ledgerService) {
+        const ledgerEntry = await this.ledgerService.appendSafe({
+          type: 'oracle.override',
+          actor: actorAddress,
+          subjectType: 'oracle-report',
+          subjectId: String(dto.reportId),
+          payload: {
+            correctionId,
+            reportId: dto.reportId,
+            projectId: dto.projectId,
+            originalCarbon: effectiveCarbon.toString(),
+            correctedCarbon: correctedCarbon.toString(),
+            carbonDelta: carbonDelta.toString(),
+            correctionEvidenceHash: dto.correctionEvidenceHash,
+            reason: dto.reason,
+          },
+        });
+        ledgerSequence = ledgerEntry?.sequence;
+      }
+
+      const legs =
+        compensate && carbonDelta !== 0n && dto.trueUpTargets
+          ? buildLegs(correctionId, carbonDelta, dto.trueUpTargets)
+          : [];
+
+      const record: HistoricalCorrectionRecord = {
+        correctionId,
+        kind: 'CORRECTION',
+        reportId: dto.reportId,
+        projectId: dto.projectId,
+        originalCarbonSequestered: effectiveCarbon.toString(),
+        correctedCarbonSequestered: correctedCarbon.toString(),
+        carbonDelta: carbonDelta.toString(),
+        originalBiodiversityScore: undefined,
+        correctedBiodiversityScore: dto.correctedBiodiversityScore,
+        correctionEvidenceHash: dto.correctionEvidenceHash,
+        reason: dto.reason,
+        actorAddress,
+        submittedAt,
+        idempotencyKey: dto.idempotencyKey,
+        auditSequence,
+        ledgerSequence,
+        compensateBonds: compensate,
+        legs,
+        trueUpSubmitted: false,
+        bondAdjustments: [],
+        status: 'COMPLETED',
+      };
+
+      // Persist before touching the chain: if the process dies mid-leg the
+      // correction is still recorded as TRUE_UP_PENDING and can be retried.
+      this.refreshDerived(record);
+      await this.saveCorrectionHistory(dto.reportId, [...history, record]);
+      await this.executeLegs(record, actorAddress, 'submit');
+      await this.saveCorrectionHistory(dto.reportId, [...history, record]);
+
+      const response = this.correctionResponse(record, `Historical report #${dto.reportId} corrected`);
+      if (idemKey) {
+        await this.redis.setEx(idemKey, 86400, JSON.stringify({ fingerprint, response }));
+      }
+      await this.redis.del(`oracle:dispute-bundle:${dto.reportId}`);
+      return response;
+    });
+  }
+
+  /**
+   * Retry the outstanding true-up legs of a correction or reversal (#607).
+   * APPLIED legs are never resubmitted. While a correction is PENDING_TARGETS,
+   * `trueUpTargets` attaches its legs; afterwards targets are immutable.
+   */
+  async retryCorrectionTrueUp(
+    reportId: number,
+    correctionId: string,
+    actorAddress: string,
+    trueUpTargets?: TrueUpTarget[],
+  ): Promise<HistoricalCorrectionResponse> {
+    this.requireCorrectionActor(actorAddress);
+    if (trueUpTargets !== undefined) this.validateTargetsOrThrow(trueUpTargets);
+
+    return this.withCorrectionLock(reportId, async () => {
+      const history = await this.getHistoricalCorrections(reportId);
+      const record = history.find((r) => r.correctionId === correctionId);
+      if (!record) {
+        throw new NotFoundException(`Correction ${correctionId} not found for report #${reportId}`);
+      }
+      if (record.status === 'REVERSED') {
+        throw new ConflictException({
+          code: 'NOT_RETRYABLE',
+          message: `Correction ${correctionId} was reversed by ${record.reversedBy}; retry the reversal instead`,
+        });
+      }
+      if (!record.legs) {
+        throw new ConflictException({
+          code: 'NOT_RETRYABLE',
+          message: `Correction ${correctionId} predates the #607 workflow and has no true-up legs to retry`,
+        });
+      }
+
+      if (record.status === 'PENDING_TARGETS') {
+        if (!trueUpTargets) {
+          throw new BadRequestException({
+            code: 'TRUE_UP_TARGETS_REQUIRED',
+            message: 'trueUpTargets are required to post this correction on-chain',
           });
         }
-      } catch (err) {
-        // Continue and record event if on-chain true up invocation fails or mock contract is offline
+        record.legs = buildLegs(record.correctionId, BigInt(record.carbonDelta), trueUpTargets);
+      } else if (trueUpTargets) {
+        throw new ConflictException({
+          code: 'TARGETS_IMMUTABLE',
+          message: 'true-up targets are fixed once legs exist; reverse the correction to re-target it',
+        });
       }
+
+      const pending = retryableLegs(record.legs);
+      if (pending.length === 0) {
+        return { ...this.correctionResponse(record, `Correction ${correctionId} already reconciled`), replayed: true };
+      }
+      const exhausted = pending.filter((l) => l.attempts >= MAX_LEG_ATTEMPTS);
+      if (exhausted.length === pending.length) {
+        throw new ConflictException({
+          code: 'ATTEMPTS_EXHAUSTED',
+          message: `All outstanding legs reached ${MAX_LEG_ATTEMPTS} attempts; investigate and reverse the correction`,
+        });
+      }
+
+      await this.executeLegs(record, actorAddress, 'retry');
+      await this.saveCorrectionHistory(reportId, history);
+      return this.correctionResponse(record, `Retried true-up for correction ${correctionId}`);
+    });
+  }
+
+  /**
+   * Reverse the latest correction of a report with a compensating REVERSAL
+   * record (#607): the effective value returns to what it was, applied legs are
+   * negated on-chain, and unapplied legs are cancelled. Only the newest
+   * correction can be reversed so the chain stays linear.
+   */
+  async reverseCorrection(
+    reportId: number,
+    correctionId: string,
+    actorAddress: string,
+    reason: string,
+  ): Promise<HistoricalCorrectionResponse> {
+    this.requireCorrectionActor(actorAddress);
+    if (!reason || reason.trim().length < 10) {
+      throw new BadRequestException('A reason of at least 10 characters is required to reverse a correction');
     }
 
-    const record: HistoricalCorrectionRecord = {
-      correctionId,
-      reportId: dto.reportId,
-      projectId: dto.projectId,
-      originalCarbonSequestered: originalCarbon.toString(),
-      correctedCarbonSequestered: correctedCarbon.toString(),
-      carbonDelta: carbonDelta.toString(),
-      originalBiodiversityScore: undefined,
-      correctedBiodiversityScore: dto.correctedBiodiversityScore,
-      correctionEvidenceHash: dto.correctionEvidenceHash,
-      reason: dto.reason,
-      actorAddress,
-      submittedAt,
-      idempotencyKey: dto.idempotencyKey,
-      auditSequence,
-      ledgerSequence,
-      trueUpSubmitted,
-      bondAdjustments,
-    };
+    return this.withCorrectionLock(reportId, async () => {
+      const history = await this.getHistoricalCorrections(reportId);
+      const index = history.findIndex((r) => r.correctionId === correctionId);
+      if (index === -1) {
+        throw new NotFoundException(`Correction ${correctionId} not found for report #${reportId}`);
+      }
+      const original = history[index];
+      if (original.kind === 'REVERSAL' || original.status === 'REVERSED') {
+        throw new ConflictException({
+          code: 'NOT_REVERSIBLE',
+          message: original.kind === 'REVERSAL'
+            ? 'A reversal cannot itself be reversed; submit a new correction instead'
+            : `Correction ${correctionId} was already reversed by ${original.reversedBy}`,
+        });
+      }
+      if (index !== history.length - 1) {
+        throw new ConflictException({
+          code: 'NOT_REVERSIBLE',
+          message: 'Only the latest correction of a report can be reversed; submit a new correction instead',
+        });
+      }
 
-    const historyKey = `oracle:report:${dto.reportId}:corrections`;
-    const existingHistoryRaw = await this.redis.get(historyKey);
-    const history: HistoricalCorrectionRecord[] = existingHistoryRaw ? JSON.parse(existingHistoryRaw) : [];
-    await this.redis.set(historyKey, JSON.stringify([...history, record]));
+      const reversalId = `rev-${correctionId}-${randomUUID().slice(0, 8)}`;
+      const now = new Date().toISOString();
+      const originalLegs = original.legs ?? this.legacyLegs(original);
+      const reversalLegs = buildReversalLegs(reversalId, originalLegs);
 
-    const response: HistoricalCorrectionResponse = {
-      success: true,
-      correction: record,
-      reconciled: true,
-      message: `Historical report #${dto.reportId} successfully corrected with compensating audit records.`,
-    };
+      let auditSequence: number | undefined;
+      if (this.auditService) {
+        const audit = await this.auditService.record({
+          entityType: 'oracle-report',
+          entityId: String(reportId),
+          action: 'oracle.correction_reversed',
+          actor: actorAddress,
+          reason,
+          before: {
+            correctionId,
+            carbonSequestered: original.correctedCarbonSequestered,
+            appliedLegs: originalLegs.filter((l) => l.status === 'APPLIED').length,
+          },
+          after: {
+            reversalId,
+            carbonSequestered: original.originalCarbonSequestered,
+            compensatingLegs: reversalLegs.map((l) => ({ bondId: l.bondId, periodIndex: l.periodIndex, amount: l.amount })),
+            cancelledLegs: retryableLegs(originalLegs).map((l) => l.legId),
+          },
+        });
+        auditSequence = audit.record?.sequence;
+      }
+      let ledgerSequence: number | undefined;
+      if (this.ledgerService) {
+        const entry = await this.ledgerService.appendSafe({
+          type: 'oracle.override',
+          actor: actorAddress,
+          subjectType: 'oracle-report',
+          subjectId: String(reportId),
+          payload: {
+            reversalId,
+            reverses: correctionId,
+            reportId,
+            originalCarbon: original.correctedCarbonSequestered,
+            correctedCarbon: original.originalCarbonSequestered,
+            carbonDelta: (-BigInt(original.carbonDelta)).toString(),
+            reason,
+          },
+        });
+        ledgerSequence = entry?.sequence;
+      }
 
-    if (dto.idempotencyKey) {
-      await this.redis.setEx(`oracle:correction:idempotency:${dto.idempotencyKey}`, 86400, JSON.stringify(response));
-    }
+      for (const leg of originalLegs) {
+        if (leg.status === 'PENDING' || leg.status === 'FAILED') leg.status = 'CANCELLED';
+      }
+      original.legs = originalLegs;
+      original.status = 'REVERSED';
+      original.reversedBy = reversalId;
+      original.updatedAt = now;
 
-    await this.redis.del(`oracle:dispute-bundle:${dto.reportId}`);
-    return response;
+      const reversal: HistoricalCorrectionRecord = {
+        correctionId: reversalId,
+        kind: 'REVERSAL',
+        reverses: correctionId,
+        reportId,
+        projectId: original.projectId,
+        originalCarbonSequestered: original.correctedCarbonSequestered,
+        correctedCarbonSequestered: original.originalCarbonSequestered,
+        carbonDelta: (-BigInt(original.carbonDelta)).toString(),
+        correctionEvidenceHash: original.correctionEvidenceHash,
+        reason,
+        actorAddress,
+        submittedAt: now,
+        auditSequence,
+        ledgerSequence,
+        compensateBonds: reversalLegs.length > 0,
+        legs: reversalLegs,
+        trueUpSubmitted: false,
+        bondAdjustments: [],
+        status: 'COMPLETED',
+      };
+      this.refreshDerived(reversal);
+      const next = [...history, reversal];
+      await this.saveCorrectionHistory(reportId, next);
+      await this.executeLegs(reversal, actorAddress, 'reverse');
+      await this.saveCorrectionHistory(reportId, next);
+      await this.redis.del(`oracle:dispute-bundle:${reportId}`);
+      return this.correctionResponse(reversal, `Correction ${correctionId} reversed`);
+    });
   }
 
   async getHistoricalCorrections(reportId: number): Promise<HistoricalCorrectionRecord[]> {
     const historyKey = `oracle:report:${reportId}:corrections`;
     const raw = await this.redis.get(historyKey);
     return raw ? JSON.parse(raw) : [];
+  }
+
+  // ── #607 workflow internals ──────────────────────────────────────────────
+
+  private requireCorrectionActor(actorAddress: string): void {
+    if (!actorAddress || typeof actorAddress !== 'string' || actorAddress.trim().length === 0) {
+      throw new ForbiddenException('An authenticated actor is required for oracle corrections');
+    }
+  }
+
+  private validateTargetsOrThrow(targets: TrueUpTarget[]): void {
+    try {
+      validateTrueUpTargets(targets);
+    } catch (err) {
+      if (err instanceof CorrectionWorkflowError) {
+        throw new BadRequestException({ code: err.code, message: err.message });
+      }
+      throw err;
+    }
+  }
+
+  private correctionFingerprint(dto: HistoricalOracleCorrectionDto): string {
+    return createHash('sha256')
+      .update(
+        JSON.stringify([
+          dto.reportId,
+          dto.projectId,
+          dto.correctedCarbonSequestered,
+          dto.correctedBiodiversityScore ?? null,
+          dto.correctionEvidenceHash,
+          dto.reason,
+          dto.compensateBonds !== false,
+          (dto.trueUpTargets ?? []).map((t) => [t.bondId, t.periodIndex, t.shareBps]),
+        ]),
+      )
+      .digest('hex');
+  }
+
+  /** Cached response for an idempotency key; 409 if the key was used for different content. */
+  private async readIdempotent(
+    key: string,
+    fingerprint: string,
+  ): Promise<HistoricalCorrectionResponse | undefined> {
+    const raw = await this.redis.get(key);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw);
+    // Entries written before #607 are the bare response, with no fingerprint.
+    if (!parsed || typeof parsed.fingerprint !== 'string') return { ...parsed, replayed: true };
+    if (parsed.fingerprint !== fingerprint) {
+      throw new ConflictException({
+        code: 'IDEMPOTENCY_KEY_REUSED',
+        message: 'idempotencyKey was already used for a different correction',
+      });
+    }
+    return { ...parsed.response, replayed: true };
+  }
+
+  private async withCorrectionLock<T>(reportId: number, fn: () => Promise<T>): Promise<T> {
+    const key = `oracle:report:${reportId}:corrections:lock`;
+    const token = randomUUID();
+    if (!(await this.redis.acquireLockOrThrow(key, token, 30_000))) {
+      throw new ConflictException({
+        code: 'CORRECTION_IN_PROGRESS',
+        message: `Another correction for report #${reportId} is in progress; retry shortly`,
+      });
+    }
+    try {
+      return await fn();
+    } finally {
+      await this.redis.releaseLockOrThrow(key, token).catch(() => undefined);
+    }
+  }
+
+  private async saveCorrectionHistory(reportId: number, history: HistoricalCorrectionRecord[]): Promise<void> {
+    await this.redis.set(`oracle:report:${reportId}:corrections`, JSON.stringify(history));
+  }
+
+  /** Pre-#607 records carry only `bondAdjustments`; treat those as applied legs. */
+  private legacyLegs(record: HistoricalCorrectionRecord): TrueUpLeg[] {
+    return (record.bondAdjustments ?? []).map((a, i) => ({
+      legId: `${record.correctionId}:legacy-${i + 1}`,
+      bondId: a.bondId,
+      periodIndex: a.periodIndex,
+      amount: a.trueUpAmount,
+      status: 'APPLIED' as const,
+      attempts: 1,
+    }));
+  }
+
+  /** Recompute status and the #461 compatibility fields from the legs. */
+  private refreshDerived(record: HistoricalCorrectionRecord): void {
+    const legs = record.legs ?? [];
+    if (record.status !== 'REVERSED') {
+      record.status = deriveStatus({
+        compensate: record.compensateBonds !== false,
+        delta: BigInt(record.carbonDelta),
+        legs,
+      });
+    }
+    const applied = legs.filter((l) => l.status === 'APPLIED');
+    record.trueUpSubmitted = applied.length > 0;
+    record.bondAdjustments = applied.map((l) => ({
+      bondId: l.bondId,
+      periodIndex: l.periodIndex,
+      trueUpAmount: l.amount,
+    }));
+  }
+
+  private correctionResponse(record: HistoricalCorrectionRecord, prefix: string): HistoricalCorrectionResponse {
+    const reconciled = record.status === 'COMPLETED';
+    const outstanding = retryableLegs(record.legs ?? []);
+    const message = reconciled
+      ? `${prefix} with compensating audit records.`
+      : record.status === 'PENDING_TARGETS'
+        ? `${prefix}; true-up of ${record.carbonDelta} awaits targets (POST .../corrections/${record.correctionId}/retry).`
+        : `${prefix}; ${outstanding.length} true-up leg(s) outstanding (POST .../corrections/${record.correctionId}/retry).`;
+    return { success: true, correction: record, reconciled, message };
+  }
+
+  /**
+   * Submit every PENDING/FAILED leg with remaining attempts. Each leg uses its
+   * own nonce, so one failure does not block the others. Failures emit a
+   * compensating `oracle.correction_true_up_failed` audit event that records
+   * the amount owed but not yet posted.
+   */
+  private async executeLegs(
+    record: HistoricalCorrectionRecord,
+    actorAddress: string,
+    phase: 'submit' | 'retry' | 'reverse',
+  ): Promise<void> {
+    const legs = retryableLegs(record.legs ?? []).filter((l) => l.attempts < MAX_LEG_ATTEMPTS);
+    if (legs.length === 0) {
+      this.refreshDerived(record);
+      return;
+    }
+
+    let adminSecret: string | undefined;
+    let adminAddress: string | undefined;
+    let couponEngineAddress: string | undefined;
+    let setupError: string | undefined;
+    try {
+      adminSecret = this.getAdminSecret();
+      adminAddress = this.stellarService.getKeypairFromSecret(adminSecret).publicKey();
+      couponEngineAddress = this.configService.getCouponEngineAddress();
+      if (!couponEngineAddress) setupError = 'coupon engine address is not configured';
+    } catch (err: any) {
+      setupError = `signing key unavailable: ${err?.message ?? String(err)}`;
+    }
+
+    const failed: TrueUpLeg[] = [];
+    for (const leg of legs) {
+      leg.attempts += 1;
+      if (setupError) {
+        leg.status = 'FAILED';
+        leg.lastError = setupError;
+        failed.push(leg);
+        continue;
+      }
+      try {
+        const nonce = await this.nonceService.next(couponEngineAddress!, adminAddress!);
+        const result = await this.contractService.invokeContractMethod(
+          couponEngineAddress!,
+          'submit_true_up_adjustment',
+          adminSecret!,
+          [
+            Address.fromString(adminAddress!).toScVal(),
+            nativeToScVal(BigInt(leg.bondId), { type: 'u64' }),
+            nativeToScVal(leg.periodIndex, { type: 'u32' }),
+            nativeToScVal(BigInt(leg.amount), { type: 'i128' }),
+            nativeToScVal(record.kind === 'REVERSAL' ? 'reversal' : 'correction', { type: 'symbol' }),
+            this.toBytes32(record.correctionEvidenceHash),
+            nativeToScVal(BigInt(nonce), { type: 'u64' }),
+          ],
+          adminAddress!,
+        );
+        leg.status = 'APPLIED';
+        leg.transactionHash = result?.transactionHash;
+        leg.appliedAt = new Date().toISOString();
+        delete leg.lastError;
+      } catch (err: any) {
+        leg.status = 'FAILED';
+        leg.lastError = String(err?.message ?? err).slice(0, 500);
+        failed.push(leg);
+      }
+    }
+
+    record.updatedAt = new Date().toISOString();
+    this.refreshDerived(record);
+
+    if (failed.length > 0 && this.auditService) {
+      await this.auditService.record({
+        entityType: 'oracle-report',
+        entityId: String(record.reportId),
+        action: 'oracle.correction_true_up_failed',
+        actor: actorAddress,
+        reason: `${phase}: ${failed.length} true-up leg(s) failed`,
+        before: { correctionId: record.correctionId, status: record.status },
+        after: {
+          outstandingAmount: failed.reduce((s, l) => s + BigInt(l.amount), 0n).toString(),
+          failedLegs: failed.map((l) => ({
+            legId: l.legId,
+            bondId: l.bondId,
+            periodIndex: l.periodIndex,
+            amount: l.amount,
+            attempts: l.attempts,
+            error: l.lastError,
+          })),
+        },
+      });
+    }
   }
 
   private getAdminSecret(): string {
