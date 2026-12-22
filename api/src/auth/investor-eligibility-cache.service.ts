@@ -70,7 +70,15 @@ export class InvestorEligibilityCacheService {
   /**
    * Stores a decision computed from `kycStatus`. `generation` must be the
    * value of `generationOf(investor)` read before the decision was computed.
-   * Returns false when the write was discarded as stale.
+   *
+   * `kycExpiresAt` is the expiry of the KYC record the decision was computed
+   * from. KYC expiry is evaluated lazily (no status transition fires at the
+   * instant a verification lapses), so the entry must not outlive it: the
+   * entry expires at `min(now + ttl, kycExpiresAt)`, and a decision computed
+   * from an already-expired record is not cached at all (#783).
+   *
+   * Returns false when the write was discarded (stale generation or expired
+   * KYC record).
    */
   set(
     investor: string,
@@ -78,15 +86,24 @@ export class InvestorEligibilityCacheService {
     decision: EligibilityDecision,
     kycStatus: KycStatus,
     generation: number,
+    kycExpiresAt: number | null = null,
   ): boolean {
     if (generation !== this.generationOf(investor)) {
       return false;
+    }
+    const now = this.now();
+    let expiresAt = now + this.ttlMs;
+    if (kycExpiresAt != null) {
+      if (kycExpiresAt <= now) {
+        return false;
+      }
+      expiresAt = Math.min(expiresAt, kycExpiresAt);
     }
     this.entries.set(this.key(investor, bondId), {
       decision: { ...decision },
       generation,
       kycStatus,
-      expiresAt: this.now() + this.ttlMs,
+      expiresAt,
     });
     return true;
   }
@@ -98,13 +115,17 @@ export class InvestorEligibilityCacheService {
   async getOrCompute(
     investor: string,
     bondId: string,
-    compute: () => Promise<{ decision: EligibilityDecision; kycStatus: KycStatus }>,
+    compute: () => Promise<{
+      decision: EligibilityDecision;
+      kycStatus: KycStatus;
+      kycExpiresAt?: number | null;
+    }>,
   ): Promise<EligibilityDecision> {
     const cached = this.get(investor, bondId);
     if (cached) return cached;
     const generation = this.generationOf(investor);
-    const { decision, kycStatus } = await compute();
-    this.set(investor, bondId, decision, kycStatus, generation);
+    const { decision, kycStatus, kycExpiresAt } = await compute();
+    this.set(investor, bondId, decision, kycStatus, generation, kycExpiresAt ?? null);
     return { ...decision };
   }
 

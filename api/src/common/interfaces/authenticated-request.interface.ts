@@ -11,6 +11,23 @@ export enum KycStatus {
 
 export type KycStatusSource = 'provider' | 'admin' | 'system' | 'import';
 
+export interface KycEvidenceReference {
+  kind: string;
+  reference: string;
+  contentHash: string;
+  provider?: string | null;
+  capturedAt?: number | null;
+}
+
+export interface KycProvenanceVerificationResult {
+  address: string;
+  valid: boolean;
+  totalDecisions: number;
+  chainedDecisions: number;
+  latestDecisionHash: string | null;
+  violations: string[];
+}
+
 export interface KycAuditEntry {
   id: string;
   address: string;
@@ -18,10 +35,23 @@ export interface KycAuditEntry {
   toStatus: KycStatus;
   source: KycStatusSource;
   actor: string | null;
+  reviewerRole?: string | null;
   reason: string | null;
   providerReference: string | null;
+  evidenceRefs?: KycEvidenceReference[];
+  sequence?: number;
+  previousDecisionHash?: string | null;
+  decisionHash?: string;
+  idempotencyKey?: string | null;
   expiresAt: number | null;
   timestamp: number;
+}
+
+export interface KycDecisionHistoryResponse {
+  address: string;
+  decisions: KycAuditEntry[];
+  total: number;
+  provenance: KycProvenanceVerificationResult;
 }
 
 export interface KycRecord {

@@ -115,6 +115,51 @@ describe('InvestorEligibilityCacheService (#438)', () => {
     });
   });
 
+  describe('KYC expiry bounds the cache entry (#783)', () => {
+    it('expires the entry when the KYC record lapses, before the TTL', () => {
+      const kycExpiresAt = clock + 5_000;
+      expect(
+        cache.set('GA', 'bond-1', ELIGIBLE, KycStatus.VERIFIED, cache.generationOf('GA'), kycExpiresAt),
+      ).toBe(true);
+      clock = kycExpiresAt - 1;
+      expect(cache.get('GA', 'bond-1')).toEqual(ELIGIBLE);
+      clock = kycExpiresAt;
+      expect(cache.get('GA', 'bond-1')).toBeUndefined();
+    });
+
+    it('keeps the normal TTL when the KYC record outlives it', () => {
+      cache.set('GA', 'bond-1', ELIGIBLE, KycStatus.VERIFIED, cache.generationOf('GA'), clock + 10 * cache.ttlMs);
+      clock += cache.ttlMs - 1;
+      expect(cache.get('GA', 'bond-1')).toEqual(ELIGIBLE);
+      clock += 1;
+      expect(cache.get('GA', 'bond-1')).toBeUndefined();
+    });
+
+    it('does not cache a decision computed from an already expired record', async () => {
+      const compute = jest.fn(async () => ({
+        decision: ELIGIBLE,
+        kycStatus: KycStatus.VERIFIED,
+        kycExpiresAt: clock,
+      }));
+      await expect(cache.getOrCompute('GA', 'bond-1', compute)).resolves.toEqual(ELIGIBLE);
+      expect(cache.size()).toBe(0);
+      await cache.getOrCompute('GA', 'bond-1', compute);
+      expect(compute).toHaveBeenCalledTimes(2);
+    });
+
+    it('getOrCompute passes the KYC expiry through to the entry', async () => {
+      await cache.getOrCompute('GA', 'bond-1', async () => ({
+        decision: ELIGIBLE,
+        kycStatus: KycStatus.VERIFIED,
+        kycExpiresAt: clock + 1_000,
+      }));
+      clock += 999;
+      expect(cache.get('GA', 'bond-1')).toEqual(ELIGIBLE);
+      clock += 1;
+      expect(cache.get('GA', 'bond-1')).toBeUndefined();
+    });
+  });
+
   describe('KycService integration', () => {
     let tmpDir: string;
 
@@ -152,6 +197,64 @@ describe('InvestorEligibilityCacheService (#438)', () => {
       const last = cache.listInvalidations('GA').pop();
       expect(last?.fromStatus).toBe(KycStatus.VERIFIED);
       expect(last?.toStatus).toBe(KycStatus.REJECTED);
+    });
+
+    it('still invalidates when the Redis refresh fails after a committed transition', async () => {
+      const redis = fakeRedis();
+      const kyc = new KycService(redis as any, new KycStoreService(), cache);
+      await kyc.verify('GA');
+      cache.set('GA', 'bond-1', ELIGIBLE, KycStatus.VERIFIED, cache.generationOf('GA'));
+
+      redis.del.mockRejectedValueOnce(new Error('redis down'));
+      await expect(kyc.reject('GA', 'fraud')).rejects.toThrow('redis down');
+
+      expect(cache.get('GA', 'bond-1')).toBeUndefined();
+      expect(cache.listInvalidations('GA').pop()).toMatchObject({
+        fromStatus: KycStatus.VERIFIED,
+        toStatus: KycStatus.REJECTED,
+      });
+    });
+
+    it('fails closed when the KYC store cannot persist the transition', async () => {
+      const store = new KycStoreService();
+      const kyc = new KycService(fakeRedis() as any, store, cache);
+      await kyc.verify('GA');
+      cache.set('GA', 'bond-1', ELIGIBLE, KycStatus.VERIFIED, cache.generationOf('GA'));
+
+      jest.spyOn(store, 'applyTransition').mockRejectedValueOnce(new Error('disk full'));
+      await expect(kyc.reject('GA', 'fraud')).rejects.toThrow('disk full');
+
+      expect(cache.get('GA', 'bond-1')).toBeUndefined();
+      expect(cache.listInvalidations('GA').pop()).toMatchObject({
+        reason: `kyc:transition_failed->${KycStatus.REJECTED}`,
+        toStatus: KycStatus.REJECTED,
+      });
+    });
+
+    it('a lookup racing a transition cannot re-cache the old decision', async () => {
+      const kyc = new KycService(fakeRedis() as any, new KycStoreService(), cache);
+      await kyc.verify('GA');
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const lookup = cache.getOrCompute('GA', 'bond-1', async () => {
+        const status = await kyc.getStatus('GA');
+        await gate;
+        return { decision: { eligible: status === KycStatus.VERIFIED }, kycStatus: status };
+      });
+      await kyc.reject('GA', 'fraud');
+      release();
+      await expect(lookup).resolves.toEqual(ELIGIBLE);
+      expect(cache.get('GA', 'bond-1')).toBeUndefined();
+    });
+
+    it('a same-status (no-op) transition does not invalidate', async () => {
+      const kyc = new KycService(fakeRedis() as any, new KycStoreService(), cache);
+      await kyc.verify('GA');
+      cache.set('GA', 'bond-1', ELIGIBLE, KycStatus.VERIFIED, cache.generationOf('GA'));
+      const before = cache.listInvalidations('GA').length;
+      await kyc.verify('GA');
+      expect(cache.get('GA', 'bond-1')).toEqual(ELIGIBLE);
+      expect(cache.listInvalidations('GA')).toHaveLength(before);
     });
 
     it('keeps working without the cache provider', async () => {

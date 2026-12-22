@@ -209,6 +209,61 @@ export function assessCrossSourceAnomaly(group: CrossSourceGroup): CrossSourceAs
 }
 
 /**
+ * Assess a single project-period for cross-source anomalies.
+ * Convenience positional wrapper supporting an optional tolerance override.
+ */
+export function assessCrossSource(
+  projectId: string,
+  periodKey: string,
+  values: CrossSourceValue[],
+  toleranceOverride?: number,
+): CrossSourceAssessment {
+  const base = assessCrossSourceAnomaly({ projectId, periodKey, values });
+  if (toleranceOverride === undefined || values.length < 2 || base.median === null) {
+    return base;
+  }
+
+  const tolerance = toleranceOverride;
+  const outliers = base.deviations.filter(
+    (entry) => entry.deviation !== null && entry.deviation > tolerance,
+  );
+  if (outliers.length === 0) {
+    return {
+      ...base,
+      kind: 'normal',
+      severity: 'info',
+      tolerance,
+      reason: `All ${values.length} sources agree within ${Math.round(tolerance * 100)}% of the median.`,
+    };
+  }
+  const maxDeviation = Math.max(...outliers.map((entry) => entry.deviation as number));
+  const severity: 'warning' | 'critical' = maxDeviation > tolerance * 2 ? 'critical' : 'warning';
+  const worst = outliers.reduce((a, b) =>
+    (b.deviation as number) > (a.deviation as number) ? b : a,
+  );
+  if (outliers.length >= 2) {
+    return {
+      ...base,
+      kind: 'conflicting_sources',
+      severity,
+      tolerance,
+      reason:
+        `${outliers.length} sources disagree with the median by more than ${Math.round(tolerance * 100)}% ` +
+        `(worst: ${worst.sourceId} deviates ${Math.round((worst.deviation as number) * 100)}%).`,
+    };
+  }
+  return {
+    ...base,
+    kind: 'outlier',
+    severity,
+    tolerance,
+    reason:
+      `Source ${worst.sourceId} deviates ${Math.round((worst.deviation as number) * 100)}% ` +
+      `from the median, beyond the ${Math.round(tolerance * 100)}% tolerance.`,
+  };
+}
+
+/**
  * Group a flat list of reports into per project-period clusters and assess each
  * one. Reports are grouped by `projectId` + `${periodStart}-${periodEnd}`.
  */

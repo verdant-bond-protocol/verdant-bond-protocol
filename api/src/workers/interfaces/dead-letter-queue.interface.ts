@@ -24,6 +24,12 @@ export interface DeadLetterEntry {
   };
 }
 
+export interface DeadLetterActor {
+  id: string;
+  roles?: string[];
+  permissions?: string[];
+}
+
 export interface DeadLetterInspectionResult {
   jobId: string;
   correlationId: string;
@@ -35,6 +41,7 @@ export interface DeadLetterInspectionResult {
     rootCause?: string;
     recommendations: string[];
   };
+  redactedPayload?: Record<string, any>;
   metadata?: Record<string, any>;
 }
 
@@ -42,7 +49,25 @@ export interface DeadLetterRetryRequest {
   jobIds: string[];
   correlationId?: string;
   force?: boolean;
+  dryRun?: boolean;
   remediationDetails?: Record<string, any>;
+}
+
+export interface DeadLetterDryRunItem {
+  jobId: string;
+  eligible: boolean;
+  decision: string;
+  reason: string;
+  errorType?: string;
+  isTransient?: boolean;
+  isIdempotent?: boolean;
+}
+
+export interface DeadLetterBatchInspectFilter {
+  jobType?: string;
+  correlationId?: string;
+  status?: 'PENDING' | 'SAFE_TO_RETRY' | 'UNSAFE' | 'REMEDIATED';
+  limit?: number;
 }
 
 export interface DeadLetterRetryResult {

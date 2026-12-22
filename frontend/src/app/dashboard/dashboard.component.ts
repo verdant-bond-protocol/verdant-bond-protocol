@@ -9,6 +9,8 @@ import { BondCardComponent } from '../shared/components/bond-card/bond-card.comp
 import { ProjectCardComponent } from '../shared/components/project-card/project-card.component';
 import { LoadingSpinnerComponent } from '../shared/components/loading-spinner/loading-spinner.component';
 import { AccessibleChartComponent, ChartDatum } from '../shared/components/accessible-chart/accessible-chart.component';
+import { StalePositionBannerComponent } from '../shared/components/stale-position-banner/stale-position-banner.component';
+import { StalePositionRefreshService } from '../shared/services/stale-position-refresh.service';
 import { Bond, Project, PaginatedResponse, PortfolioResponse } from '../shared/interfaces/bond.interface';
 import { appErrorMessage } from '../shared/errors/api-error';
 
@@ -21,7 +23,7 @@ type SectionState = 'loading' | 'error' | 'empty' | 'ready';
 @Component({
   selector: 'app-dashboard',
   standalone: true,
-  imports: [CommonModule, RouterModule, BondCardComponent, ProjectCardComponent, LoadingSpinnerComponent, AccessibleChartComponent],
+  imports: [CommonModule, RouterModule, BondCardComponent, ProjectCardComponent, LoadingSpinnerComponent, AccessibleChartComponent, StalePositionBannerComponent],
   template: `
     <div class="dashboard">
       <h1 class="page-title">Dashboard</h1>
@@ -107,6 +109,17 @@ type SectionState = 'loading' | 'error' | 'empty' | 'ready';
             }
           </div>
         </div>
+
+        @if (walletService.address()) {
+          <app-stale-position-banner
+            [status]="positionRefresh.status()"
+            [staleReason]="positionRefresh.staleReason()"
+            [retryAttempt]="positionRefresh.retryAttempt()"
+            [errorMessage]="positionRefresh.errorMessage()"
+            [canRefresh]="positionRefresh.canRefresh()"
+            (refreshRequested)="refreshPortfolio()"
+          />
+        }
 
         @switch (portfolioState()) {
           @case ('loading') {
@@ -268,14 +281,32 @@ export class DashboardComponent implements OnInit, OnDestroy {
   private readonly apiService = inject(ApiService);
   private readonly router = inject(Router);
   readonly walletService = inject(WalletService);
+  readonly positionRefresh = inject(StalePositionRefreshService);
 
   readonly bonds = signal<Bond[]>([]);
   readonly projects = signal<Project[]>([]);
 
-  // Wallet-scoped aggregate portfolio (#116).
-  readonly portfolio = signal<PortfolioResponse | null>(null);
-  readonly portfolioState = signal<SectionState>('loading');
-  readonly portfolioError = signal('');
+  // Wallet-scoped aggregate portfolio (#116) with stale-position detection & refresh (#778).
+  readonly portfolio = computed<PortfolioResponse | null>(
+    () => this.positionRefresh.snapshot()?.portfolio ?? null,
+  );
+  readonly portfolioError = computed(() => this.positionRefresh.errorMessage() ?? '');
+  readonly portfolioState = computed<SectionState>(() => {
+    if (!this.walletService.address()) {
+      return 'empty';
+    }
+    const status = this.positionRefresh.status();
+    if (status === 'refreshing' && !this.positionRefresh.snapshot()) {
+      return 'loading';
+    }
+    if ((status === 'error' || status === 'unauthorized') && !this.positionRefresh.snapshot()) {
+      return 'error';
+    }
+    if (this.positionRefresh.snapshot()) {
+      return 'ready';
+    }
+    return 'loading';
+  });
 
   readonly totalBonds = signal(0);
   readonly activeBonds = signal(0);
@@ -293,6 +324,11 @@ export class DashboardComponent implements OnInit, OnDestroy {
   private readonly bondsRefresh$ = new Subject<void>();
   private readonly projectsRefresh$ = new Subject<void>();
   private readonly destroy$ = new Subject<void>();
+  private readonly onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && this.walletService.address()) {
+      this.positionRefresh.evaluateStaleness();
+    }
+  };
 
   /** Chart and its data table share this one model (#206). */
   readonly sequestrationChart = computed<ChartDatum[]>(() =>
@@ -316,9 +352,15 @@ export class DashboardComponent implements OnInit, OnDestroy {
     this.loadBonds();
     this.loadProjects();
     this.loadPortfolio();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
   }
 
   ngOnDestroy(): void {
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.destroy$.next();
     this.destroy$.complete();
   }
@@ -348,17 +390,7 @@ export class DashboardComponent implements OnInit, OnDestroy {
 
   refreshPortfolio(): void {
     if (!this.walletService.address()) return;
-    this.portfolioState.set('loading');
-    this.apiService.getPortfolio(undefined, true).subscribe({
-      next: (p) => {
-        this.portfolio.set(p);
-        this.portfolioState.set('ready');
-      },
-      error: () => {
-        this.portfolioError.set('Failed to refresh portfolio');
-        this.portfolioState.set('error');
-      },
-    });
+    this.positionRefresh.refresh({ force: true, reason: 'manual_invalidation' });
   }
 
   private loadBonds(): void {
@@ -371,26 +403,9 @@ export class DashboardComponent implements OnInit, OnDestroy {
 
   private loadPortfolio(): void {
     if (!this.walletService.address()) {
-      this.portfolioState.set('empty');
       return;
     }
-    this.portfolioState.set('loading');
-    this.portfolioError.set('');
-    defer(() => this.apiService.getPortfolio())
-      .pipe(
-        tap({
-          next: (p) => {
-            this.portfolio.set(p);
-            this.portfolioState.set('ready');
-          },
-          error: () => {
-            this.portfolioError.set(appErrorMessage(this.lastError, 'Failed to load portfolio'));
-            this.portfolioState.set('error');
-          },
-        }),
-        catchError(() => EMPTY),
-      )
-      .subscribe();
+    this.positionRefresh.refresh({ force: false });
   }
 
   private fetchBonds(): Observable<PaginatedResponse<Bond>> {

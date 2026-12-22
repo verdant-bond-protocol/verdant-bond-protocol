@@ -6,6 +6,7 @@ import { IncidentDrillService } from './incident-drill.service';
 import { BondStateMachine, CouponStateMachine, SettlementStateMachine } from '../bonds/bond.state-machine';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { ReconciliationModule } from '../reconciliation/reconciliation.module';
+import { OracleModule } from '../oracle/oracle.module';
 import { SnapshotRestoreVerificationService } from './snapshot-restore-verification.service';
 import { SideEffectCheckpointService } from './side-effect-checkpoint.service';
 import { RepairCheckpointService } from './repair-checkpoint.service';
@@ -13,7 +14,7 @@ import { ResumableRepairOrchestrator } from './resumable-repair.orchestrator';
 import { RepairAdminController } from './repair-admin.controller';
 
 @Module({
-  imports: [NotificationsModule, ReconciliationModule],
+  imports: [NotificationsModule, ReconciliationModule, OracleModule],
   controllers: [RecoveryController, RepairAdminController],
   providers: [
     RecoveryService,

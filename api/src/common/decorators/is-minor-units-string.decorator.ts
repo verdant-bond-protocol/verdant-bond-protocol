@@ -1,7 +1,12 @@
 import { applyDecorators } from '@nestjs/common';
 import { Transform } from 'class-transformer';
 import { registerDecorator, ValidationOptions } from 'class-validator';
-import { I128_MAX, MAX_MINOR_UNITS_STRING_LENGTH, parseMinorUnits } from '../utils/bigint.util';
+import {
+  I128_MAX,
+  MAX_MINOR_UNITS_STRING_LENGTH,
+  parseMinorUnits,
+  parsePositiveMinorUnits,
+} from '../utils/bigint.util';
 
 /**
  * Validates a large-integer financial amount sent as a base-10 minor-unit
@@ -29,6 +34,34 @@ export function IsMinorUnitsString(validationOptions?: ValidationOptions) {
           defaultMessage: (args) =>
             `${args?.property ?? 'amount'} must be a base-10 integer string of at most ` +
             `${MAX_MINOR_UNITS_STRING_LENGTH} characters in [0, ${I128_MAX}] (JSON numbers are not accepted)`,
+        },
+      });
+    },
+  );
+}
+
+/**
+ * Validates a strictly positive (> 0) large-integer financial amount sent as a
+ * base-10 minor-unit string. Restores the raw request value before validation
+ * so `enableImplicitConversion` cannot coerce a rounded JSON number into a
+ * valid-looking digit string.
+ */
+export function IsPositiveMinorUnitsString(validationOptions?: ValidationOptions) {
+  return applyDecorators(
+    Transform(({ obj, key }) => obj[key], { toClassOnly: true }),
+    function (object: object, propertyName: string) {
+      registerDecorator({
+        name: 'isPositiveMinorUnitsString',
+        target: object.constructor,
+        propertyName,
+        options: validationOptions,
+        validator: {
+          validate(value: unknown) {
+            return parsePositiveMinorUnits(value) !== null;
+          },
+          defaultMessage: (args) =>
+            `${args?.property ?? 'amount'} must be a positive base-10 integer string of at most ` +
+            `${MAX_MINOR_UNITS_STRING_LENGTH} characters in [1, ${I128_MAX}] (JSON numbers are not accepted)`,
         },
       });
     },

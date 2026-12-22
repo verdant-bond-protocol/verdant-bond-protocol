@@ -66,15 +66,26 @@ export const bondLifecycleInvariants = {
     totalSubscribed: string,
     totalSupply: string,
   ): Promise<InvariantResult> {
-    const subscribed = BigInt(totalSubscribed);
-    const supply = BigInt(totalSupply);
-    const passed = subscribed <= supply;
+    const subscribed = parseStrictBigInt(totalSubscribed, 'totalSubscribed');
+    const supply = parseStrictBigInt(totalSupply, 'totalSupply');
+    const passed =
+      subscribed.ok &&
+      supply.ok &&
+      subscribed.value >= 0n &&
+      supply.value >= 0n &&
+      subscribed.value <= supply.value;
     return {
       name: 'INV-001: subscribed <= totalSupply',
       passed,
       message: passed
         ? `totalSubscribed (${totalSubscribed}) does not exceed totalSupply (${totalSupply})`
-        : `totalSubscribed (${totalSubscribed}) exceeds totalSupply (${totalSupply}): impossible state`,
+        : !subscribed.ok
+          ? subscribed.error
+          : !supply.ok
+            ? supply.error
+            : subscribed.value < 0n || supply.value < 0n
+              ? `totalSubscribed (${totalSubscribed}) and totalSupply (${totalSupply}) must be non-negative`
+              : `totalSubscribed (${totalSubscribed}) exceeds totalSupply (${totalSupply}): impossible state`,
       code: 'INV-001',
     };
   },
@@ -135,14 +146,16 @@ export const ownershipInvariants = {
     holderAddress: string,
     balance: string,
   ): Promise<InvariantResult> {
-    const bal = BigInt(balance);
-    const passed = bal > 0n;
+    const parsedBalance = parseStrictBigInt(balance, 'balance');
+    const passed = parsedBalance.ok && parsedBalance.value > 0n;
     return {
       name: 'INV-004: holder balance must be positive',
       passed,
       message: passed
         ? `Holder ${holderAddress} has positive balance (${balance})`
-        : `Holder ${holderAddress} has non-positive balance (${balance}) in holder index: impossible state`,
+        : parsedBalance.ok
+          ? `Holder ${holderAddress} has non-positive balance (${balance}) in holder index: impossible state`
+          : parsedBalance.error,
       code: 'INV-004',
     };
   },
@@ -156,11 +169,29 @@ export const ownershipInvariants = {
     holderBalances: Record<string, string>,
     totalSubscribed: string,
   ): Promise<InvariantResult> {
-    const sum = Object.values(holderBalances).reduce(
-      (acc, b) => acc + BigInt(b),
-      0n,
-    );
-    const total = BigInt(totalSubscribed);
+    let sum = 0n;
+    for (const [address, balance] of Object.entries(holderBalances)) {
+      const parsedBalance = parseStrictBigInt(balance, `holderBalances[${address}]`);
+      if (!parsedBalance.ok) {
+        return {
+          name: 'INV-005: sum of holder balances equals totalSubscribed',
+          passed: false,
+          message: parsedBalance.error,
+          code: 'INV-005',
+        };
+      }
+      sum += parsedBalance.value;
+    }
+    const parsedTotal = parseStrictBigInt(totalSubscribed, 'totalSubscribed');
+    if (!parsedTotal.ok) {
+      return {
+        name: 'INV-005: sum of holder balances equals totalSubscribed',
+        passed: false,
+        message: parsedTotal.error,
+        code: 'INV-005',
+      };
+    }
+    const total = parsedTotal.value;
     const passed = sum === total;
     return {
       name: 'INV-005: sum of holder balances equals totalSubscribed',

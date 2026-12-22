@@ -326,7 +326,7 @@ export class JobQueueService {
     admittedFor?: string,
     idemKey?: string,
   ): Promise<Job> {
-    let jobId = crypto.randomUUID();
+    const jobId = crypto.randomUUID();
     let idempotencyClaimed = false;
     const idempotencyStoreKey = idemKey ? `${this.IDEMPOTENCY_PREFIX}${idemKey}` : undefined;
 

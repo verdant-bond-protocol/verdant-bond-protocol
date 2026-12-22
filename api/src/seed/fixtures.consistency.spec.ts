@@ -86,6 +86,7 @@ describe('buildSeedDataset internal consistency', () => {
   });
 
   it('is deterministic: two builds produce byte-identical output', () => {
-    expect(JSON.stringify(buildSeedDataset())).toEqual(JSON.stringify(buildSeedDataset()));
+    const fixedNow = 1_780_000_000_000;
+    expect(JSON.stringify(buildSeedDataset(fixedNow))).toEqual(JSON.stringify(buildSeedDataset(fixedNow)));
   });
 });

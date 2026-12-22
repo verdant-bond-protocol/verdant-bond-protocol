@@ -1,8 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { OracleIncidentRepository } from '../oracle/oracle-incident.repository';
 import { DexReconciliationService } from '../marketplace/dex.reconciliation.service';
 import { HolderIndexService } from '../bonds/holder-index.service';
 import { BondsService } from '../bonds/bonds.service';
+import { LiabilityReserveAlertService } from '../bonds/liability-reserve-alert.service';
 import {
   OpsDashboardResponse,
   UnresolvedException,
@@ -20,6 +21,7 @@ export class OpsService {
     private readonly dexReconciliation: DexReconciliationService,
     private readonly holderIndex: HolderIndexService,
     private readonly bondsService: BondsService,
+    @Optional() private readonly reserveAlerts?: LiabilityReserveAlertService,
   ) {}
 
   async getDashboard(): Promise<OpsDashboardResponse> {
@@ -123,11 +125,46 @@ export class OpsService {
       bondsHealth = { status: 'unhealthy', description: 'Failed to check bonds status' };
     }
 
+    // 4. Reserve-to-liability coverage breaches (#782)
+    let reservesHealth: HealthIndicator = { status: 'healthy', description: 'All monitored bonds are fully reserved' };
+    if (this.reserveAlerts) {
+      try {
+        const summary = await this.reserveAlerts.getBreachSummary();
+        const open = summary.activeCount + summary.acknowledgedCount;
+        if (open > 0) {
+          // An unacknowledged insolvency-grade breach is unhealthy; anything
+          // else that is still open (incl. acknowledged) is degraded.
+          const unhealthy = summary.alerts.some(
+            (a) => a.status === 'ACTIVE' && a.severity !== 'WARNING',
+          );
+          reservesHealth = {
+            status: unhealthy ? 'unhealthy' : 'degraded',
+            description: `${summary.activeCount} active, ${summary.acknowledgedCount} acknowledged reserve breach(es); total shortfall ${summary.totalShortfall}`,
+          };
+          unresolvedExceptions.push(
+            ...summary.alerts.map((a) => ({
+              id: a.alertId,
+              source: 'reserves/liability_coverage',
+              severity: a.severity,
+              message: `Bond ${a.bondId} reserves cover ${(a.coverageBps / 100).toFixed(2)}% of liabilities (shortfall ${a.shortfall}, ${a.status.toLowerCase()})`,
+              link: `/admin/bonds/${a.bondId}/reserve-alerts/${a.alertId}`,
+            })),
+          );
+        }
+      } catch (err) {
+        this.logger.error(`Failed to fetch reserve breach alerts: ${err}`);
+        reservesHealth = { status: 'unhealthy', description: 'Failed to fetch reserve coverage status' };
+      }
+    } else {
+      reservesHealth = { status: 'degraded', description: 'Reserve breach alerting is not configured' };
+    }
+
     return {
       indicators: {
         oracle: oracleHealth,
         marketplace: marketplaceHealth,
         bonds: bondsHealth,
+        reserves: reservesHealth,
       },
       unresolvedExceptions,
       staleRecords,
