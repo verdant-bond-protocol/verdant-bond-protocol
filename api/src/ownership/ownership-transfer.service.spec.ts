@@ -93,7 +93,6 @@ describe('OwnershipTransferService (#542)', () => {
     expect(() => svc.accept(pending.id, 'mallory')).toThrow(OwnershipTransferError);
     expect(svc.getOwner('bond:104')).toBe('alice');
   });
-});
 
   it('supports explicit expiry inspection and deterministic mixed-status listing', () => {
     let clock = 1_700_000_000_000;

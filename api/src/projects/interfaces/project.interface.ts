@@ -56,6 +56,19 @@ export interface CertificationVersion {
   previousCid: string | null;
   kind: CertificationKind;
   uploadedAt: string;
+  contentHash?: string;
+}
+
+export interface CertificationHashVerificationResult {
+  projectId: number;
+  projectStatus: ProjectStatusEnum;
+  certificationVersion: number;
+  certificationCid: string;
+  computedHash: string;
+  expectedHash?: string;
+  verified: boolean;
+  verifiedAt: string;
+  verifiedBy?: string;
 }
 
 export interface CouponCertification {

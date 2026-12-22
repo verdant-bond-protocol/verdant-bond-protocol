@@ -49,8 +49,6 @@ export const RolePermissions: Record<Role, Permission[]> = {
     Permission.TRANSFER_BOND,
     Permission.REQUEST_CONVERSION_QUOTE,
     Permission.CONSUME_CONVERSION_QUOTE,
-    Permission.RECONCILE_PAYOUTS,
-    Permission.EXPORT_INVESTOR_COMPLIANCE,
   ],
   [Role.SETTLEMENT_MANAGER]: [
     Permission.RECONCILE_HOLDERS,

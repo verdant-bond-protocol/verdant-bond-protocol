@@ -21,6 +21,7 @@ export class ListBondDto {
   quoteAsset: QuoteAssetSymbol;
 
   @IsNumber()
+  @IsPositive()
   @IsOptional()
   expiresAfterSeconds?: number = 604800;
 

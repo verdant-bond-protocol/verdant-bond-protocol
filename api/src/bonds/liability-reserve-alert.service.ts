@@ -20,7 +20,7 @@ export type AlertStatus = 'ACTIVE' | 'ACKNOWLEDGED' | 'RESOLVED';
 
 export interface AlertAuditEntry {
   timestamp: string;
-  action: 'TRIGGERED' | 'RETRIED' | 'ESCALATED' | 'ACKNOWLEDGED' | 'RESOLVED';
+  action: 'TRIGGERED' | 'RETRIED' | 'ESCALATED' | 'DEESCALATED' | 'ACKNOWLEDGED' | 'RESOLVED';
   actor?: string;
   details: string;
 }
@@ -63,6 +63,25 @@ export interface ThresholdConfig {
   emergencyThresholdBps?: number; // e.g. 5000 (50%)
 }
 
+/**
+ * Mirror of the bond-issuer contract's `redemption_coverage` view
+ * (`RedemptionCoverage` in contracts/bond-issuer/src/lib.rs): principal due
+ * across all holders vs. the funded redemption pool, both in stroops.
+ */
+export interface RedemptionCoverageSnapshot {
+  totalPrincipalDue: bigint | string;
+  fundedAmount: bigint | string;
+}
+
+/** Aggregated breach view for the ops dashboard. */
+export interface ReserveBreachSummary {
+  activeCount: number;
+  acknowledgedCount: number;
+  worstSeverity: AlertSeverity;
+  totalShortfall: string;
+  alerts: LiabilityReserveAlertRecord[];
+}
+
 export interface AcknowledgeAlertDto {
   actor: string;
   role: string;
@@ -79,6 +98,13 @@ export interface ResolveAlertDto {
 const DEFAULT_WARNING_BPS = 9000;
 const DEFAULT_CRITICAL_BPS = 8000;
 const DEFAULT_EMERGENCY_BPS = 5000;
+
+const SEVERITY_RANK: Record<AlertSeverity, number> = {
+  ADEQUATE: 0,
+  WARNING: 1,
+  CRITICAL_DEFICIT: 2,
+  EMERGENCY_INSOLVENCY: 3,
+};
 
 const AUTHORIZED_ACK_ROLES = ['admin', 'risk_officer', 'settlement_admin', 'operator'];
 const AUTHORIZED_RESOLVE_ROLES = ['admin', 'settlement_admin'];
@@ -237,11 +263,31 @@ export class LiabilityReserveAlertService {
           });
 
           await this.persistAlert(existing);
-          this.dispatchNotification(existing, false);
+          // Deduplicated: the breach was already announced when this alert
+          // was triggered. Re-observing it must not page operators again.
           return existing;
         }
 
-        // Escalation: severity worsened (or changed) -> resolve previous as superseded, create new alert
+        // De-escalation: the deficit narrowed into a milder tier. Keep the
+        // same alert (and any operator acknowledgment) instead of opening a
+        // new one, and do not notify: nothing got worse.
+        if (SEVERITY_RANK[severity] < SEVERITY_RANK[existing.severity]) {
+          const previous = existing.severity;
+          existing.severity = severity;
+          existing.totalLiabilities = totalLiabilities.toString();
+          existing.availableReserves = totalReserves.toString();
+          existing.shortfall = shortfall.toString();
+          existing.coverageBps = coverageBps;
+          existing.auditTrail.push({
+            timestamp: now,
+            action: 'DEESCALATED',
+            details: `Severity eased ${previous} -> ${severity}: shortfall=${shortfall}, coverage=${coverageBps}bps`,
+          });
+          await this.persistAlert(existing);
+          return existing;
+        }
+
+        // Escalation: severity worsened -> resolve previous as superseded, create new alert
         existing.status = 'RESOLVED';
         existing.resolvedAt = now;
         existing.auditTrail.push({
@@ -280,7 +326,7 @@ export class LiabilityReserveAlertService {
     this.bondActiveAlerts.set(bondId, alertId);
     await this.persistAlert(newAlert);
 
-    this.dispatchNotification(newAlert, true);
+    this.dispatchNotification(newAlert);
     this.logger.warn(
       `[ALERT] Bond ${bondId} liability shortfall: shortfall=${shortfall}, coverage=${coverageBps}bps, severity=${severity}`,
     );
@@ -413,12 +459,58 @@ export class LiabilityReserveAlertService {
     return results.sort((a, b) => new Date(b.triggeredAt).getTime() - new Date(a.triggeredAt).getTime());
   }
 
-  private dispatchNotification(alert: LiabilityReserveAlertRecord, isNew: boolean): void {
+  /**
+   * Evaluates the on-chain redemption coverage view for a bond. Principal due
+   * is the liability and the funded redemption pool is the reserve, so a
+   * breach alert fires exactly when the contract reports a shortfall.
+   */
+  async evaluateRedemptionCoverage(
+    bondId: number,
+    coverage: RedemptionCoverageSnapshot,
+    reason = 'On-chain redemption coverage evaluation',
+  ): Promise<LiabilityReserveAlertRecord | null> {
+    let due: bigint;
+    let funded: bigint;
+    try {
+      due = BigInt(coverage.totalPrincipalDue);
+      funded = BigInt(coverage.fundedAmount);
+    } catch {
+      throw new BadRequestException('Redemption coverage amounts must be integers');
+    }
+    return this.evaluateFunding(bondId, due, funded, reason);
+  }
+
+  /**
+   * Breach summary for the ops dashboard: every unresolved alert, worst
+   * first, with the aggregate shortfall across bonds.
+   */
+  async getBreachSummary(): Promise<ReserveBreachSummary> {
+    const open = Array.from(this.alerts.values()).filter((a) => a.status !== 'RESOLVED');
+    open.sort(
+      (a, b) =>
+        SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] ||
+        (BigInt(b.shortfall) > BigInt(a.shortfall) ? 1 : BigInt(b.shortfall) < BigInt(a.shortfall) ? -1 : 0) ||
+        a.bondId - b.bondId,
+    );
+    const totalShortfall = open.reduce((sum, a) => sum + BigInt(a.shortfall), 0n);
+    return {
+      activeCount: open.filter((a) => a.status === 'ACTIVE').length,
+      acknowledgedCount: open.filter((a) => a.status === 'ACKNOWLEDGED').length,
+      worstSeverity: open[0]?.severity ?? 'ADEQUATE',
+      totalShortfall: totalShortfall.toString(),
+      alerts: open.map((a) => ({ ...a, auditTrail: [...a.auditTrail] })),
+    };
+  }
+
+  /**
+   * One notification per alert record: a new breach or an escalation opens a
+   * new alert and pages once. The event id is stable per alert, so the
+   * notification service drops any duplicate delivery of the same breach.
+   */
+  private dispatchNotification(alert: LiabilityReserveAlertRecord): void {
     if (!this.notificationsService) return;
 
-    const eventId = isNew
-      ? `liability-alert-${alert.bondId}-${alert.alertId}`
-      : `liability-alert-${alert.bondId}-${alert.alertId}-retry-${alert.retryCount}`;
+    const eventId = `liability-alert-${alert.bondId}-${alert.alertId}`;
 
     try {
       this.notificationsService.createNotification({

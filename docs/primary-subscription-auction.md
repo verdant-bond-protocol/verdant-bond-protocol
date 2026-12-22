@@ -20,7 +20,8 @@ late orders, including transactions executed exactly at cutoff.
 ## Formal allocation
 
 Let S be available tranche supply, d_i the sum of committed bond units for KYC
-identity i, and D the sum of d_i. Orders cannot be canceled after commitment.
+identity i, and D the sum of d_i. An investor may cancel a whole order with
+`cancel_subscription` before cutoff (#639); a cancelled order counts as zero demand.
 Identity admission and commitments are fixed at cutoff.
 
 * If D < S (undersubscribed) or D = S (exact fill), allocate d_i to each identity.
@@ -60,3 +61,34 @@ The entitlement authority and token configuration are deployment responsibilitie
 Identity commitments should be derived from the existing compliance/KYC process,
 without putting personal identity data on-chain. Admission is deliberately sealed
 for this issuance so later entitlement edits cannot change its historical result.
+
+## Fairness under oversubscription (#612)
+
+`contracts/bond-issuer/src/subscription_fairness_test.rs` pins these properties
+when demand D exceeds supply S:
+
+| Property | Statement |
+|---|---|
+| Conservation | allocations sum to exactly `min(S, D)`; the treasury receives `sum(allocated) * face_value`; the contract holds no escrow after settlement |
+| No over-allocation | `0 <= allocated_i <= requested_i`; zero requests get zero |
+| Quota | `floor(q_i) <= allocated_i <= floor(q_i) + 1`, with `q_i = S * d_i / D` |
+| Request monotonicity | a strictly smaller request never gets more than a larger one in the same book |
+| Determinism | the same book settles the same way whatever the commit order; exact ties go to the canonical first entry |
+| Identity fairness | splitting one identity's demand across wallets does not raise its total |
+| Cancellation | a cancelled order gets nothing at settlement and is refunded once |
+| Retry | a settlement rolled back by a failed transfer, once retried, gives exactly the allocation an unfailed run would give; a second settlement is rejected |
+| Authorization | only the admin entitles wallets; only entitled wallets commit; commits need the investor's signature and a fresh nonce; `identity_cap` bounds any identity's demand |
+
+Edge cases:
+
+- **Alabama paradox.** Largest-remainder apportionment is not monotone in
+  capacity: adding one unit of supply can lower one identity's allocation by
+  one unit. The quota rule above still holds. The tests deliberately do not
+  assert capacity monotonicity.
+- **Invalid books** (negative capacity or requests, a request above
+  `MAX_SUPPLY`, more than 32 wallets) are rejected with `InvalidAuction`
+  before any state changes.
+- **Recovery.** Settlement is atomic. If any refund or treasury transfer fails
+  (for example a deauthorised trustline), nothing is allocated and the
+  auction stays open for settlement. Fix the trustline and call
+  `settle_subscription` again.

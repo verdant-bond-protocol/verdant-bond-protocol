@@ -2,6 +2,7 @@ import { ConflictException, HttpStatus, Inject, Injectable, Optional } from '@ne
 import { createHash, randomUUID } from 'crypto';
 import { ErrorCode } from '../common/errors/error-codes';
 import { ApiProblemException } from '../common/errors/problem-exception';
+import { MAX_MINOR_UNITS_STRING_LENGTH } from '../common/utils/bigint.util';
 import {
   ConsumeQuoteInput,
   ConversionExecutionResult,
@@ -76,8 +77,8 @@ export class QuoteConversionService {
       }
     }
 
-    const now = input.now ?? new Date();
     const rate = await this.rateSource.getRate(baseCurrency, quoteCurrency);
+    const now = input.now ?? new Date();
     this.validateRateSample(rate, now);
 
     const num = this.parsePositiveBoundedBigInt(rate.rateNumerator, 'rateNumerator', this.config.maxRateValue);
@@ -290,7 +291,11 @@ export class QuoteConversionService {
   }
 
   private parsePositiveBoundedBigInt(raw: string, field: string, max: bigint): bigint {
-    if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+    if (
+      typeof raw !== 'string' ||
+      raw.length > MAX_MINOR_UNITS_STRING_LENGTH ||
+      !/^\d+$/.test(raw.trim())
+    ) {
       throw new ApiProblemException(ErrorCode.VALIDATION_FAILED, {
         detail: `${field} must be a positive integer string in minor units`,
       });

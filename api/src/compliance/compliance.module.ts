@@ -7,6 +7,7 @@ import { ComplianceSnapshotService } from './services/compliance-snapshot.servic
 import { KycCommitmentService } from './services/kyc-commitment.service';
 import { InvestorRejectionExplanationService } from './services/investor-rejection-explanation.service';
 import { GovernanceReceiptService } from './services/governance-receipt.service';
+import { JurisdictionRuleMigrationService } from './services/jurisdiction-rule-migration.service';
 import { AuditModule } from '../audit/audit.module';
 
 @Global()
@@ -21,6 +22,7 @@ import { AuditModule } from '../audit/audit.module';
     KycCommitmentService,
     InvestorRejectionExplanationService,
     GovernanceReceiptService,
+    JurisdictionRuleMigrationService,
   ],
   exports: [
     ComplianceRulesEngine,
@@ -30,6 +32,7 @@ import { AuditModule } from '../audit/audit.module';
     KycCommitmentService,
     InvestorRejectionExplanationService,
     GovernanceReceiptService,
+    JurisdictionRuleMigrationService,
   ],
 })
 export class ComplianceModule {}

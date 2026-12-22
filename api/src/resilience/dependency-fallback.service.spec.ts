@@ -98,8 +98,8 @@ describe('DependencyFallbackService', () => {
       }
     }
 
-    let breakers = service.getCircuitBreakerStatus();
-    let breaker = breakers.find((b) => b.dependency === 'ipfs_gateway');
+    const breakers = service.getCircuitBreakerStatus();
+    const breaker = breakers.find((b) => b.dependency === 'ipfs_gateway');
     expect(breaker?.state).toEqual('OPEN');
 
     // After timeout (mocked), should transition to HALF_OPEN
