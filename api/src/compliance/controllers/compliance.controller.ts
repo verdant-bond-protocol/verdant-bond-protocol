@@ -177,6 +177,8 @@ export class ComplianceController {
       return {
         decision,
         kycStatus: kycRecord?.status ?? KycStatus.PENDING,
+        // Bounds the cache entry so a lapsing verification is re-evaluated (#783).
+        kycExpiresAt: kycRecord?.expiresAt ?? null,
       };
     };
 

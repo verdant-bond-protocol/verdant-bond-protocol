@@ -492,17 +492,51 @@ describe('DisputeLifecycle (#625)', () => {
       expect(ledger.paid.get(d.id)).toEqual({ toClaimant: 1000000n, toRespondent: 0n });
     });
 
-    it('reports a lost evidence write as a retryable conflict', async () => {
+    it('rebases a concurrent evidence append onto the latest version without losing either item', async () => {
       const { svc, store } = setup();
       const d = await svc.open(CLAIMANT, INPUT);
-      const stale = store.get(d.id)!;
-      await svc.submitEvidence(RESPONDENT, d.id, { contentHash: HASH_B, description: 'r' });
-      jest.spyOn(store, 'get').mockReturnValueOnce(stale);
-      const p = svc.submitEvidence(CLAIMANT, d.id, { contentHash: HASH_A, description: 'c' });
-      await expectCode(p, 'conflict');
+      const save = store.save.bind(store);
+      jest.spyOn(store, 'save').mockImplementationOnce((_stale, expectedVersion) => {
+        const concurrent = store.get(d.id)!;
+        concurrent.evidence.push({
+          id: 'evd_concurrent',
+          submittedBy: RESPONDENT.id,
+          role: 'respondent',
+          contentHash: HASH_B,
+          description: 'respondent evidence',
+          submittedAt: T0,
+        });
+        concurrent.history.push({
+          type: 'evidence_submitted',
+          actor: RESPONDENT.id,
+          at: T0,
+          detail: 'evd_concurrent',
+        });
+        concurrent.version += 1;
+        save(concurrent, expectedVersion);
+        throw new DisputeError('conflict', 'concurrent evidence write won');
+      });
 
-      await svc.submitEvidence(CLAIMANT, d.id, { contentHash: HASH_A, description: 'c' });
-      expect(store.get(d.id)!.evidence).toHaveLength(2);
+      const submitted = await svc.submitEvidence(CLAIMANT, d.id, { contentHash: HASH_A, description: 'claimant evidence' });
+      const latest = store.get(d.id)!;
+
+      expect(submitted.contentHash).toBe(HASH_A);
+      expect(latest.evidence.map((e) => e.contentHash).sort()).toEqual([HASH_A, HASH_B].sort());
+      expect(latest.version).toBe(3);
+      expect(latest.history.filter((event) => event.type === 'evidence_submitted')).toHaveLength(2);
+    });
+
+    it('returns a retryable conflict after the single safe rebase also loses its compare-and-set', async () => {
+      const { svc, store } = setup();
+      const d = await svc.open(CLAIMANT, INPUT);
+      jest.spyOn(store, 'save').mockImplementation(() => {
+        throw new DisputeError('conflict', 'concurrent update');
+      });
+
+      const attempt = svc.submitEvidence(CLAIMANT, d.id, { contentHash: HASH_A, description: 'claimant evidence' });
+      await expectCode(attempt, 'conflict');
+      await attempt.catch((error: DisputeError) => expect(error.retryable).toBe(true));
+      expect(store.get(d.id)!.evidence).toEqual([]);
     });
   });
 

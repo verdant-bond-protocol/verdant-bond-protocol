@@ -267,4 +267,57 @@ describe('InvariantMonitor (#562)', () => {
       expect(monitor.status(ADMIN)[0].health).toBe('healthy');
     });
   });
+
+  describe('retry backoff, bounded history, and recovery reset (#704)', () => {
+    it('retries transient check errors with backoff and retains bounded history', async () => {
+      let attempts = 0;
+      const monitor = new InvariantMonitor(
+        [
+          {
+            id: 'transient',
+            check: () => {
+              attempts += 1;
+              if (attempts < 2) throw new Error('temporary rpc reset');
+              return pass('transient');
+            },
+          },
+        ],
+        { maxAttempts: 3, retryBackoffMs: 5, maxHistorySize: 2 },
+      );
+
+      const r1 = await monitor.run(ADMIN, T0);
+      const r2 = await monitor.run(ADMIN, T0 + 1000);
+      const r3 = await monitor.run(ADMIN, T0 + 2000);
+
+      expect(r1.ok).toBe(true);
+      expect(attempts).toBe(4); // 2 on first run + 1 + 1 on subsequent runs
+      const history = monitor.getHistory(ADMIN);
+      expect(history).toHaveLength(2);
+      expect(history[0]).toBe(r2);
+      expect(history[1]).toBe(r3);
+    });
+
+    it('allows admin to reset a check or all checks for incident recovery, rejecting non-admins', async () => {
+      const monitor = new InvariantMonitor([{ id: 'sum', check: () => fail('sum') }]);
+      await monitor.run(ADMIN, T0);
+      expect(monitor.status(ADMIN)[0].health).toBe('violated');
+
+      expect(() => monitor.resetCheck(USER, 'sum')).toThrow(InvariantMonitorError);
+      expect(() => monitor.resetAll(USER)).toThrow(InvariantMonitorError);
+      expect(() => monitor.getHistory(USER)).toThrow(InvariantMonitorError);
+      expect(() => monitor.resetCheck(ADMIN, 'missing')).toThrow(/Unknown invariant id/);
+
+      monitor.resetCheck(ADMIN, 'sum');
+      expect(monitor.status(ADMIN)[0]).toMatchObject({ id: 'sum', health: 'unknown', consecutiveFailures: 0 });
+
+      monitor.resetAll(ADMIN);
+      expect(monitor.getHistory(ADMIN)).toEqual([]);
+    });
+
+    it('rejects negative retryBackoffMs and non-positive maxHistorySize', () => {
+      const a: MonitoredInvariant = { id: 'a', check: () => pass() };
+      expect(() => new InvariantMonitor([a], { retryBackoffMs: -1 })).toThrow(/retryBackoffMs/);
+      expect(() => new InvariantMonitor([a], { maxHistorySize: 0 })).toThrow(/maxHistorySize/);
+    });
+  });
 });

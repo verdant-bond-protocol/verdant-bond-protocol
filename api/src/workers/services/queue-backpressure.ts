@@ -21,6 +21,13 @@ import { JobType } from '../interfaces/job.interface';
  * re-queue it without passing admission again. See docs/queue-backpressure.md.
  */
 
+export type PressureLevel = 'normal' | 'elevated' | 'saturated';
+
+/** Upper bound on a single operation's declared cost weight (#699). */
+export const MAX_OPERATION_COST = 10;
+/** Default utilization ratio at which queue pressure transitions to `elevated`. */
+export const DEFAULT_HIGH_WATERMARK_RATIO = 0.8;
+
 export interface QueueTypeLimit {
   /** Pending jobs of this type admitted for non-privileged callers. */
   maxDepth: number;
@@ -30,12 +37,20 @@ export interface QueueTypeLimit {
   adminReserve: number;
   /** Retry-After hint returned when this type is saturated. */
   retryAfterSeconds: number;
+  /** Default relative compute/IO cost weight for one job of this type (#699). */
+  costWeight: number;
+  /** Maximum weighted cost budget for non-privileged callers (#699). */
+  maxCost: number;
+  /** Extra weighted cost budget reserved for privileged callers (#699). */
+  adminCostReserve: number;
 }
 
 export interface QueueLimits {
   enabled: boolean;
   globalMaxDepth: number;
   globalAdminReserve: number;
+  /** Utilization ratio in (0, 1] where pressure enters `elevated` (#699). */
+  highWatermarkRatio: number;
   types: Record<JobType, QueueTypeLimit>;
 }
 
@@ -43,12 +58,53 @@ export const DEFAULT_QUEUE_LIMITS: QueueLimits = {
   enabled: true,
   globalMaxDepth: 1_000,
   globalAdminReserve: 50,
+  highWatermarkRatio: DEFAULT_HIGH_WATERMARK_RATIO,
   types: {
-    [JobType.DATA_EXPORT]: { maxDepth: 100, perUserMaxDepth: 3, adminReserve: 10, retryAfterSeconds: 60 },
-    [JobType.RECONCILIATION]: { maxDepth: 5, perUserMaxDepth: 1, adminReserve: 2, retryAfterSeconds: 300 },
-    [JobType.PORTFOLIO_REBALANCE]: { maxDepth: 200, perUserMaxDepth: 5, adminReserve: 10, retryAfterSeconds: 30 },
-    [JobType.ORACLE_SYNC]: { maxDepth: 50, perUserMaxDepth: 5, adminReserve: 10, retryAfterSeconds: 60 },
-    [JobType.COUPON_DISTRIBUTION]: { maxDepth: 500, perUserMaxDepth: 50, adminReserve: 50, retryAfterSeconds: 30 },
+    [JobType.DATA_EXPORT]: {
+      maxDepth: 100,
+      perUserMaxDepth: 3,
+      adminReserve: 10,
+      retryAfterSeconds: 60,
+      costWeight: 3,
+      maxCost: 300,
+      adminCostReserve: 30,
+    },
+    [JobType.RECONCILIATION]: {
+      maxDepth: 5,
+      perUserMaxDepth: 1,
+      adminReserve: 2,
+      retryAfterSeconds: 300,
+      costWeight: 5,
+      maxCost: 25,
+      adminCostReserve: 10,
+    },
+    [JobType.PORTFOLIO_REBALANCE]: {
+      maxDepth: 200,
+      perUserMaxDepth: 5,
+      adminReserve: 10,
+      retryAfterSeconds: 30,
+      costWeight: 2,
+      maxCost: 400,
+      adminCostReserve: 20,
+    },
+    [JobType.ORACLE_SYNC]: {
+      maxDepth: 50,
+      perUserMaxDepth: 5,
+      adminReserve: 10,
+      retryAfterSeconds: 60,
+      costWeight: 2,
+      maxCost: 100,
+      adminCostReserve: 20,
+    },
+    [JobType.COUPON_DISTRIBUTION]: {
+      maxDepth: 500,
+      perUserMaxDepth: 50,
+      adminReserve: 50,
+      retryAfterSeconds: 30,
+      costWeight: 4,
+      maxCost: 2_000,
+      adminCostReserve: 200,
+    },
   },
 };
 
@@ -63,6 +119,11 @@ const positiveInt = (raw: string | undefined, fallback: number): number => {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 };
 
+const ratioInUnitInterval = (raw: string | undefined, fallback: number): number => {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : fallback;
+};
+
 /**
  * Resolve limits from the environment. Every override is optional; a missing
  * or malformed value keeps the default rather than unbounding the queue.
@@ -70,29 +131,50 @@ const positiveInt = (raw: string | undefined, fallback: number): number => {
  *   JOB_QUEUE_BACKPRESSURE=off               kill switch (rollback path)
  *   JOB_QUEUE_MAX_DEPTH=<n>                  global bound
  *   JOB_QUEUE_ADMIN_RESERVE=<n>              global privileged headroom
+ *   JOB_QUEUE_HIGH_WATERMARK_RATIO=<0..1>    elevated pressure threshold (#699)
  *   JOB_QUEUE_MAX_DEPTH_<TYPE>=<n>           per-type bound, e.g. _DATA_EXPORT
  *   JOB_QUEUE_USER_MAX_DEPTH_<TYPE>=<n>      per-user bound for a type
+ *   JOB_QUEUE_ADMIN_RESERVE_<TYPE>=<n>       per-type privileged headroom (#699)
+ *   JOB_QUEUE_RETRY_AFTER_<TYPE>=<n>         per-type Retry-After seconds (#699)
+ *   JOB_QUEUE_MAX_COST_<TYPE>=<n>            per-type weighted cost budget (#699)
  */
 export function resolveQueueLimits(env: NodeJS.ProcessEnv = process.env): QueueLimits {
   const types = {} as Record<JobType, QueueTypeLimit>;
   for (const type of Object.values(JobType)) {
     const base = DEFAULT_QUEUE_LIMITS.types[type];
     const suffix = type.toUpperCase();
+    const maxDepth = positiveInt(env[`JOB_QUEUE_MAX_DEPTH_${suffix}`], base.maxDepth);
+    const adminReserve = positiveInt(env[`JOB_QUEUE_ADMIN_RESERVE_${suffix}`], base.adminReserve);
+    const retryAfterSeconds = Math.max(
+      1,
+      positiveInt(env[`JOB_QUEUE_RETRY_AFTER_${suffix}`], base.retryAfterSeconds),
+    );
+    const defaultMaxCost = maxDepth * base.costWeight;
     types[type] = {
       ...base,
-      maxDepth: positiveInt(env[`JOB_QUEUE_MAX_DEPTH_${suffix}`], base.maxDepth),
+      maxDepth,
       perUserMaxDepth: positiveInt(env[`JOB_QUEUE_USER_MAX_DEPTH_${suffix}`], base.perUserMaxDepth),
+      adminReserve,
+      retryAfterSeconds,
+      maxCost: positiveInt(env[`JOB_QUEUE_MAX_COST_${suffix}`], defaultMaxCost),
+      adminCostReserve: adminReserve * base.costWeight,
     };
   }
+  const globalMaxDepth = positiveInt(env.JOB_QUEUE_MAX_DEPTH, DEFAULT_QUEUE_LIMITS.globalMaxDepth);
+  const globalAdminReserve = positiveInt(env.JOB_QUEUE_ADMIN_RESERVE, DEFAULT_QUEUE_LIMITS.globalAdminReserve);
   return {
     enabled: env.JOB_QUEUE_BACKPRESSURE !== 'off',
-    globalMaxDepth: positiveInt(env.JOB_QUEUE_MAX_DEPTH, DEFAULT_QUEUE_LIMITS.globalMaxDepth),
-    globalAdminReserve: positiveInt(env.JOB_QUEUE_ADMIN_RESERVE, DEFAULT_QUEUE_LIMITS.globalAdminReserve),
+    globalMaxDepth,
+    globalAdminReserve,
+    highWatermarkRatio: ratioInUnitInterval(
+      env.JOB_QUEUE_HIGH_WATERMARK_RATIO,
+      DEFAULT_QUEUE_LIMITS.highWatermarkRatio,
+    ),
     types,
   };
 }
 
-export type BackpressureScope = 'global' | 'type' | 'user' | 'contended';
+export type BackpressureScope = 'global' | 'type' | 'user' | 'cost' | 'contended';
 
 export interface BackpressureDecision {
   admitted: boolean;
@@ -105,12 +187,45 @@ export interface QueueDepths {
   global: number;
   type: number;
   user: number;
+  /** Current weighted cost of pending jobs of this type (#699). */
+  typeCost?: number;
+  /** Cost weight of the incoming operation (#699). */
+  operationCost?: number;
+}
+
+/**
+ * Classifies queue pressure in O(1) time & space against the high-watermark ratio.
+ */
+export function classifyPressure(
+  depth: number,
+  maxDepth: number,
+  highWatermarkRatio = DEFAULT_HIGH_WATERMARK_RATIO,
+): PressureLevel {
+  if (maxDepth <= 0 || depth >= maxDepth) return 'saturated';
+  if (depth / maxDepth >= highWatermarkRatio) return 'elevated';
+  return 'normal';
+}
+
+/**
+ * Computes a deterministic, bounded `Retry-After` hint in O(1) time & space.
+ * Returns `baseSeconds` at exact saturation (`depth <= limit`), scaling linearly
+ * up to `2 * baseSeconds` when reserve/overshoot load is also present.
+ */
+export function computeAdaptiveRetryAfter(
+  baseSeconds: number,
+  depth: number,
+  limit: number,
+): number {
+  const safeBase = Math.max(1, Math.floor(baseSeconds));
+  if (limit <= 0 || depth <= limit) return safeBase;
+  const overshootRatio = Math.min(1, (depth - limit) / limit);
+  return Math.ceil(safeBase * (1 + overshootRatio));
 }
 
 /**
  * Pure admission rule, kept separate from Redis so every boundary can be
- * tested exhaustively. Bounds are checked tightest-first so the caller sees
- * the scope it can actually do something about.
+ * tested exhaustively in O(1) time and O(1) space. Bounds are checked
+ * tightest-first so the caller sees the scope it can actually act on.
  */
 export function decideAdmission(
   limits: QueueLimits,
@@ -127,6 +242,20 @@ export function decideAdmission(
   const typeBound = typeLimit.maxDepth + (privileged ? typeLimit.adminReserve : 0);
   if (depths.type >= typeBound) {
     return { admitted: false, scope: 'type', depth: depths.type, limit: typeBound };
+  }
+
+  if (depths.typeCost !== undefined || depths.operationCost !== undefined) {
+    const incomingCost = depths.operationCost ?? typeLimit.costWeight;
+    const currentTypeCost = depths.typeCost ?? depths.type * typeLimit.costWeight;
+    const costBound = typeLimit.maxCost + (privileged ? typeLimit.adminCostReserve : 0);
+    if (currentTypeCost + incomingCost > costBound) {
+      return {
+        admitted: false,
+        scope: 'cost',
+        depth: currentTypeCost + incomingCost,
+        limit: costBound,
+      };
+    }
   }
 
   const globalBound = limits.globalMaxDepth + (privileged ? limits.globalAdminReserve : 0);

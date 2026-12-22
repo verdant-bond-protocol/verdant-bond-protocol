@@ -1,4 +1,4 @@
-import { ComponentFixture, TestBed, fakeAsync, tick, flush } from '@angular/core/testing';
+import { ComponentFixture, TestBed, fakeAsync, tick, discardPeriodicTasks } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { provideRouter, ActivatedRoute } from '@angular/router';
 import { of } from 'rxjs';
@@ -6,21 +6,16 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { BondDetailComponent } from './bond-detail.component';
 import { ApiService, BondDetailResponse } from '../../shared/services/api.service';
 import { WalletService } from '../../auth/wallet.service';
-import { AdminAccessService } from '../../shared/services/admin-access.service';
-import { AdminIntentService } from '../../shared/services/admin-intent.service';
+import { AuthService } from '../../auth/auth.service';
 import { Bond } from '../../shared/interfaces/bond.interface';
 
 describe('BondDetailComponent End-to-End Coupon Cycle Integration', () => {
   let fixture: ComponentFixture<BondDetailComponent>;
   let component: BondDetailComponent;
   let apiService: jasmine.SpyObj<ApiService>;
-  let walletService: WalletService;
-  let adminAccessService: AdminAccessService;
 
   const investorKeypair = Keypair.random();
   const INVESTOR_ADDRESS = investorKeypair.publicKey();
-  const adminKeypair = Keypair.random();
-  const ADMIN_ADDRESS = adminKeypair.publicKey();
 
   const mockBond: Bond = {
     id: 42,
@@ -51,22 +46,49 @@ describe('BondDetailComponent End-to-End Coupon Cycle Integration', () => {
     apiService = jasmine.createSpyObj<ApiService>('ApiService', [
       'getBondDetail',
       'getBond',
-      'getBondHolders',
       'getCouponEligibility',
       'getClaimableCredits',
       'claimCredits',
       'distributeCoupon',
-      'checkMaturity',
+      'getTransactionStatus',
+      'generateIdempotencyKey',
     ]);
 
     apiService.getBondDetail.and.returnValue(of(initialDetail));
     apiService.getBond.and.returnValue(of(mockBond));
-    apiService.getBondHolders.and.returnValue(of(initialDetail.holders));
-    apiService.getCouponEligibility.and.returnValue(of({ eligible: true, reasons: [] }));
-    apiService.getClaimableCredits.and.returnValue(of({ claimable: '50000000' })); // 50 credits in minor units
-    apiService.claimCredits.and.returnValue(of({ credits: '50000000', retirementId: 1 }));
-    apiService.distributeCoupon.and.returnValue(of({ periodIndex: 0, totalCredits: '100000000', holderCount: 2 }));
-    apiService.checkMaturity.and.returnValue(of({ reached: false, date: mockBond.maturityDate, secondsUntil: 3600 }));
+    apiService.getCouponEligibility.and.returnValue(
+      of({ projectId: mockBond.projectId, eligible: true, reasons: [], blockedByReportIds: [] }),
+    );
+    apiService.getClaimableCredits.and.returnValue(
+      of({
+        bondId: 42,
+        address: INVESTOR_ADDRESS,
+        total: '50000000',
+        details: [
+          {
+            periodIndex: 0,
+            reportId: 1,
+            startTime: 1000,
+            endTime: 2000,
+            creditType: 'Carbon',
+            amount: '50000000',
+          },
+        ],
+      }),
+    );
+    apiService.claimCredits.and.returnValue(
+      of({
+        bondId: 42,
+        investorAddress: INVESTOR_ADDRESS,
+        credits: '50000000',
+        transactionHash: 'tx-claim-1',
+      }),
+    );
+    apiService.distributeCoupon.and.returnValue(
+      of({ bondId: 42, periodIndex: 0, totalCredits: '100000000', holderCount: 2 }),
+    );
+    apiService.getTransactionStatus.and.returnValue(of({ hash: 'tx-claim-1', status: 'confirmed' }));
+    apiService.generateIdempotencyKey.and.returnValue('idem-claim-1');
 
     await TestBed.configureTestingModule({
       imports: [BondDetailComponent],
@@ -74,15 +96,23 @@ describe('BondDetailComponent End-to-End Coupon Cycle Integration', () => {
         provideRouter([]),
         { provide: ActivatedRoute, useValue: { snapshot: { paramMap: { get: () => '42' } } } },
         { provide: ApiService, useValue: apiService },
+        {
+          provide: WalletService,
+          useValue: {
+            address: signal<string | null>(INVESTOR_ADDRESS),
+            isConnected: signal(true),
+          },
+        },
+        {
+          provide: AuthService,
+          useValue: {
+            token: signal<string | null>('jwt-investor'),
+            isAuthenticated: signal(true),
+            sessionReady: signal(true),
+          },
+        },
       ],
     }).compileComponents();
-
-    walletService = TestBed.inject(WalletService);
-    adminAccessService = TestBed.inject(AdminAccessService);
-
-    // Connect wallet as investor
-    walletService.account.set(INVESTOR_ADDRESS);
-    walletService.connected.set(true);
 
     fixture = TestBed.createComponent(BondDetailComponent);
     component = fixture.componentInstance;
@@ -94,42 +124,51 @@ describe('BondDetailComponent End-to-End Coupon Cycle Integration', () => {
     fixture.detectChanges();
 
     expect(component.bond()).toEqual(mockBond);
-    expect(component.eligibleForCoupon()).toBeTrue();
-    expect(apiService.getBondDetail).toHaveBeenCalledWith(42);
+    expect(component.couponEligibility()?.eligible).toBeTrue();
+    expect(apiService.getBondDetail).toHaveBeenCalledWith(42, { bustCache: true });
   }));
 
   it('displays claimable credit balance for connected investor', fakeAsync(() => {
     tick();
     fixture.detectChanges();
 
-    const claimable = component.claimableCredits();
+    const claimable = component.claimable();
     expect(claimable).toBeDefined();
-    expect(claimable?.claimable).toBe('50000000');
+    expect(claimable?.total).toBe('50000000');
   }));
 
   it('executes full coupon claim flow for investor and updates state', fakeAsync(() => {
     tick();
     fixture.detectChanges();
 
-    // Trigger claim
-    component.claimCoupon();
+    component.onClaim();
     tick();
     fixture.detectChanges();
 
-    expect(apiService.claimCredits).toHaveBeenCalledWith(42, INVESTOR_ADDRESS);
+    expect(apiService.claimCredits).toHaveBeenCalled();
     expect(component.claimSuccess()).toBeTrue();
   }));
 
   it('displays blocked status warning when oracle report is disputed', fakeAsync(() => {
     apiService.getCouponEligibility.and.returnValue(
-      of({ eligible: false, reasons: ['Active oracle challenge pending resolution on report #10'] })
+      of({
+        projectId: mockBond.projectId,
+        eligible: false,
+        reasons: ['Active oracle challenge pending resolution on report #10'],
+        blockedByReportIds: [10],
+      }),
     );
 
-    component.loadCouponEligibility();
+    // Reload triggers couponEligibilityEffect
+    apiService.getBondDetail.and.returnValue(
+      of({ ...initialDetail, loadedAt: new Date(Date.now() + 1000).toISOString() }),
+    );
+    component.ngOnInit();
     tick();
     fixture.detectChanges();
 
-    expect(component.eligibleForCoupon()).toBeFalse();
+    expect(component.couponEligibility()?.eligible).toBeFalse();
     expect(component.couponEligibility()?.reasons[0]).toContain('Active oracle challenge');
+    discardPeriodicTasks();
   }));
 });

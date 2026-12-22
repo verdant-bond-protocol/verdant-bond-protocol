@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -8,11 +9,23 @@ import {
 import * as crypto from 'crypto';
 import { RedisService } from '../common/services/redis.service';
 import {
+  BatchSecurityInvalidationResult,
   canRevokeSessions,
+  canTriggerSecurityInvalidation,
+  SECURITY_EVENT_TYPES,
+  SecurityEventInvalidationInput,
+  SecurityEventInvalidationRecord,
+  SecurityEventType,
   SESSION_EPOCH_TTL_SECONDS,
   SessionActor,
   SessionClaims,
+  SessionInvalidationScope,
 } from './session-revocation.interface';
+
+const MAX_MIRROR_ENTRIES = 50_000;
+const MAX_SECURITY_EVENT_CACHE = 10_000;
+const MAX_HISTORY_PER_WALLET = 200;
+const MAX_SECURITY_EVENT_BATCH = 500;
 
 /**
  * Stale-session and token-revocation handling.
@@ -40,6 +53,10 @@ export class SessionService {
   private readonly logger = new Logger(SessionService.name);
   private readonly epochMemory = new Map<string, { value: number; expiresAt: number }>();
   private readonly revokedMemory = new Map<string, number>();
+  /** O(1) idempotency mirror for processed security invalidation events (#721). */
+  private readonly securityEventMemory = new Map<string, SecurityEventInvalidationRecord>();
+  /** O(1) per-wallet history index (bounded to MAX_HISTORY_PER_WALLET entries per wallet). */
+  private readonly securityHistoryByWallet = new Map<string, SecurityEventInvalidationRecord[]>();
   private failOpen = process.env.SESSION_REVOCATION_FAIL_OPEN === 'true';
 
   constructor(private readonly redis: RedisService) {}
@@ -57,6 +74,10 @@ export class SessionService {
     return `session:revoked:${jti}`;
   }
 
+  private static securityEventKey(eventId: string): string {
+    return `session:sec-event:${eventId}`;
+  }
+
   /** Mint the claims a newly issued token pair must carry. */
   async issue(address: string): Promise<{ sessionVersion: number; jti: string }> {
     return { sessionVersion: await this.currentVersion(address), jti: crypto.randomUUID() };
@@ -68,7 +89,7 @@ export class SessionService {
     try {
       raw = await this.redis.getOrThrow(key);
     } catch (error) {
-      const mirrored = this.epochMemory.get(address);
+      const mirrored = this.epochMemory.get(address.toLowerCase());
       if (mirrored && mirrored.expiresAt > Date.now()) return mirrored.value;
       if (this.failOpen) return 0;
       throw new ServiceUnavailableException('Session state is unavailable');
@@ -111,7 +132,7 @@ export class SessionService {
       JSON.stringify({ revokedAt: Date.now() }),
       { EX: ttlSeconds },
     );
-    this.revokedMemory.set(jti, Date.now() + ttlSeconds * 1000);
+    this.setBounded(this.revokedMemory, jti, Date.now() + ttlSeconds * 1000, MAX_MIRROR_ENTRIES);
     if (stored === null && !this.failOpen) {
       throw new ServiceUnavailableException('Session revocation is unavailable; retry the request');
     }
@@ -142,7 +163,226 @@ export class SessionService {
     }
   }
 
+  /**
+   * Security-event-driven session invalidation with idempotent `eventId`
+   * deduplication (#721).
+   *
+   * Semantics:
+   *  - Normal: Invalidates all sessions for `targetAddress` (wallet epoch bump)
+   *    or one targeted session (`jti` deny-list) and records an auditable event.
+   *  - Failure: Rejects malformed inputs (`400`) and fails closed (`503`) if
+   *    Redis is unavailable (unless `failOpen` is enabled) WITHOUT marking
+   *    `eventId` consumed, so subsequent retries execute cleanly.
+   *  - Retry: Replaying an already-applied `eventId` returns
+   *    `status: 'deduplicated'` in O(1) without bumping the wallet epoch again,
+   *    so newly authenticated sessions created after key rotation are never
+   *    accidentally invalidated by event-bus retries.
+   *  - Authorization: Enforces `canTriggerSecurityInvalidation()` before any
+   *    store lookup or mutation.
+   *
+   * Time Complexity: O(1) per event.
+   * Space Complexity: O(min(E, MAX_SECURITY_EVENT_CACHE)) bounded.
+   */
+  async invalidateOnSecurityEvent(
+    input: SecurityEventInvalidationInput,
+    actor: SessionActor,
+  ): Promise<SecurityEventInvalidationRecord> {
+    const eventId = input?.eventId?.trim();
+    const targetAddress = input?.targetAddress?.trim();
+    const eventType = input?.eventType;
+    const scope: SessionInvalidationScope = input?.scope ?? 'all_sessions';
+
+    if (!eventId) {
+      throw new BadRequestException('eventId is required for security-event invalidation');
+    }
+    if (!targetAddress) {
+      throw new BadRequestException('targetAddress is required for security-event invalidation');
+    }
+    if (!SECURITY_EVENT_TYPES.includes(eventType as SecurityEventType)) {
+      throw new BadRequestException(`Unsupported security event type: ${String(eventType)}`);
+    }
+    if (scope !== 'all_sessions' && scope !== 'single_session') {
+      throw new BadRequestException(`Unsupported invalidation scope: ${String(scope)}`);
+    }
+    if (scope === 'single_session' && !input.jti?.trim()) {
+      throw new BadRequestException('jti is required when scope is single_session');
+    }
+
+    if (!canTriggerSecurityInvalidation(actor, targetAddress, eventType)) {
+      throw new ForbiddenException(
+        `Not authorized to trigger ${eventType} session invalidation for ${targetAddress}`,
+      );
+    }
+
+    const existing = await this.lookupProcessedSecurityEvent(eventId);
+    if (existing) {
+      if (existing.targetAddress.toLowerCase() !== targetAddress.toLowerCase()) {
+        throw new BadRequestException(
+          `Security eventId ${eventId} was already processed for a different target wallet`,
+        );
+      }
+      return { ...existing, status: 'deduplicated' };
+    }
+
+    const reason = input.reason?.trim() || `security_event:${eventType}`;
+    const previousEpoch = await this.currentVersion(targetAddress);
+    let newEpoch = previousEpoch;
+    let revokedJti: string | undefined;
+
+    if (scope === 'single_session') {
+      revokedJti = input.jti!.trim();
+      await this.revokeToken(revokedJti);
+    } else {
+      newEpoch = await this.revokeAll(targetAddress, actor, reason);
+    }
+
+    const record: SecurityEventInvalidationRecord = {
+      eventId,
+      eventType,
+      targetAddress,
+      scope,
+      actorAddress: actor.walletAddress,
+      previousEpoch,
+      newEpoch,
+      revokedJti,
+      status: 'invalidated',
+      invalidatedAt: new Date().toISOString(),
+      reason,
+    };
+
+    await this.recordProcessedSecurityEvent(record);
+    this.logger.warn(
+      `Security event ${eventType} (${eventId}) invalidated ${scope} for ${targetAddress} (epoch ${previousEpoch} -> ${newEpoch})`,
+    );
+    return { ...record };
+  }
+
+  /**
+   * Process a bounded batch of security-event invalidations with partial-failure
+   * isolation (#721). Failed items are reported with `retryable` flags and never
+   * block unrelated wallets in the same batch.
+   *
+   * Time Complexity: O(B) for batch size B <= 500.
+   * Space Complexity: O(B).
+   */
+  async invalidateSessionsForSecurityEvents(
+    inputs: SecurityEventInvalidationInput[],
+    actor: SessionActor,
+  ): Promise<BatchSecurityInvalidationResult> {
+    if (!Array.isArray(inputs)) {
+      throw new BadRequestException('events must be an array');
+    }
+    if (inputs.length > MAX_SECURITY_EVENT_BATCH) {
+      throw new BadRequestException(
+        `Batch size ${inputs.length} exceeds maximum allowed (${MAX_SECURITY_EVENT_BATCH})`,
+      );
+    }
+
+    const result: BatchSecurityInvalidationResult = {
+      succeeded: [],
+      deduplicated: [],
+      failed: [],
+    };
+
+    for (const input of inputs) {
+      try {
+        const record = await this.invalidateOnSecurityEvent(input, actor);
+        if (record.status === 'deduplicated') {
+          result.deduplicated.push(record);
+        } else {
+          result.succeeded.push(record);
+        }
+      } catch (err) {
+        result.failed.push({
+          eventId: input?.eventId ?? '',
+          targetAddress: input?.targetAddress ?? '',
+          error: err instanceof Error ? err.message : String(err),
+          retryable: err instanceof ServiceUnavailableException,
+        });
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Read the security-event invalidation history for a wallet in O(H) time (#721).
+   * Restricted to the wallet owner or authorized session-revocation operators.
+   */
+  getSecurityInvalidationHistory(
+    targetAddress: string,
+    actor: SessionActor,
+  ): SecurityEventInvalidationRecord[] {
+    if (!canRevokeSessions(actor, targetAddress)) {
+      throw new ForbiddenException('You may only inspect security invalidation history for your own wallet');
+    }
+    const entries = this.securityHistoryByWallet.get(targetAddress.toLowerCase()) ?? [];
+    return entries.map((entry) => ({ ...entry }));
+  }
+
+  private async lookupProcessedSecurityEvent(
+    eventId: string,
+  ): Promise<SecurityEventInvalidationRecord | null> {
+    const key = SessionService.securityEventKey(eventId);
+    try {
+      const raw = await this.redis.getOrThrow(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as SecurityEventInvalidationRecord;
+        this.cacheSecurityEvent(parsed);
+        return parsed;
+      }
+      return null;
+    } catch {
+      const mirrored = this.securityEventMemory.get(eventId);
+      if (mirrored) return mirrored;
+      if (this.failOpen) return null;
+      throw new ServiceUnavailableException('Security event deduplication state is unavailable');
+    }
+  }
+
+  private async recordProcessedSecurityEvent(
+    record: SecurityEventInvalidationRecord,
+  ): Promise<void> {
+    this.cacheSecurityEvent(record);
+    const key = SessionService.securityEventKey(record.eventId);
+    await this.redis.set(key, JSON.stringify(record), { EX: SESSION_EPOCH_TTL_SECONDS });
+  }
+
+  private cacheSecurityEvent(record: SecurityEventInvalidationRecord): void {
+    const alreadyCached = this.securityEventMemory.has(record.eventId);
+    this.setBounded(
+      this.securityEventMemory,
+      record.eventId,
+      record,
+      MAX_SECURITY_EVENT_CACHE,
+    );
+    if (!alreadyCached) {
+      const walletKey = record.targetAddress.toLowerCase();
+      const history = this.securityHistoryByWallet.get(walletKey) ?? [];
+      history.push(record);
+      if (history.length > MAX_HISTORY_PER_WALLET) {
+        history.shift();
+      }
+      this.securityHistoryByWallet.set(walletKey, history);
+    }
+  }
+
+  private setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+    if (!map.has(key) && map.size >= maxSize) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) {
+        map.delete(oldestKey);
+      }
+    }
+    map.set(key, value);
+  }
+
   private mirrorEpoch(address: string, value: number): void {
-    this.epochMemory.set(address, { value, expiresAt: Date.now() + SESSION_EPOCH_TTL_SECONDS * 1000 });
+    this.setBounded(
+      this.epochMemory,
+      address.toLowerCase(),
+      { value, expiresAt: Date.now() + SESSION_EPOCH_TTL_SECONDS * 1000 },
+      MAX_MIRROR_ENTRIES,
+    );
   }
 }

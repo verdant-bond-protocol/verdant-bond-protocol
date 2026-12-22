@@ -7,6 +7,9 @@ import {
   AuthorizationGrantView,
   AuthorizationListOptions,
   AuthorizationStatus,
+  CapabilityDecision,
+  GrantOptions,
+  MAX_SENSITIVE_GRANT_TTL_MS,
 } from './authorization.interface';
 
 export interface CleanupReport {
@@ -34,9 +37,17 @@ export class AuthorizationService {
     grantedBy: string,
     ttlMs: number,
     now: number = Date.now(),
+    options: GrantOptions = {},
   ): AuthorizationGrant {
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
       throw new AuthorizationError('ttlMs must be a positive number', 'invalid_expiry');
+    }
+    const sensitive = options.sensitive === true;
+    if (sensitive) {
+      this.assertSensitiveTtl(ttlMs);
+      if (grantedBy === subjectAddress) {
+        throw new AuthorizationError('a sensitive capability cannot be granted to oneself', 'unauthorized_actor');
+      }
     }
     const nowIso = new Date(now).toISOString();
     const record: AuthorizationGrant = {
@@ -51,7 +62,8 @@ export class AuthorizationService {
       renewedById: null,
       revokedAt: null,
       revokedBy: null,
-      audit: [{ at: nowIso, event: 'granted', actor: grantedBy }],
+      sensitive,
+      audit: [{ at: nowIso, event: 'granted', actor: grantedBy, ...(sensitive ? { note: 'sensitive' } : {}) }],
     };
     this.grants.set(record.id, record);
     return record;
@@ -89,6 +101,43 @@ export class AuthorizationService {
   }
 
   /**
+   * Whether `subjectAddress` may perform `scope` right now, and if not, why
+   * (#660). A live grant wins; otherwise the most recent matching grant says
+   * whether the capability lapsed or was revoked, so a caller can be told to
+   * ask for a renewal rather than just "forbidden".
+   */
+  checkCapability(subjectAddress: string, scope: string, now: number = Date.now()): CapabilityDecision {
+    const matching = [...this.grants.values()].filter(
+      (grant) => grant.subjectAddress === subjectAddress && grant.scope === scope,
+    );
+    const live = matching.find((grant) => this.effectiveStatus(grant, now) === AuthorizationStatus.Active);
+    if (live) return { allowed: true, reason: 'active', grant: live };
+    const latest = matching.sort((a, b) => Date.parse(b.grantedAt) - Date.parse(a.grantedAt))[0];
+    if (!latest) return { allowed: false, reason: 'missing' };
+    const status = this.effectiveStatus(latest, now);
+    return { allowed: false, reason: status === AuthorizationStatus.Revoked ? 'revoked' : 'expired', grant: latest };
+  }
+
+  private assertSensitiveTtl(ttlMs: number): void {
+    if (ttlMs > MAX_SENSITIVE_GRANT_TTL_MS) {
+      throw new AuthorizationError(
+        `a sensitive capability may last at most ${MAX_SENSITIVE_GRANT_TTL_MS} ms`,
+        'invalid_expiry',
+      );
+    }
+  }
+
+  /** Whether `subjectAddress` holds a live grant for the exact protected-action scope. */
+  isAuthorized(subjectAddress: string, scope: string, now: number = Date.now()): boolean {
+    return [...this.grants.values()].some(
+      (grant) =>
+        grant.subjectAddress === subjectAddress &&
+        grant.scope === scope &&
+        this.effectiveStatus(grant, now) === AuthorizationStatus.Active,
+    );
+  }
+
+  /**
    * Transition every stored grant whose effective status is `Expired` but
    * whose persisted status is still `Active` into `Expired`, recording an
    * audit entry on each. Safe to run repeatedly (a cron job or an on-demand
@@ -123,6 +172,14 @@ export class AuthorizationService {
     if (record.renewedById) {
       throw new AuthorizationError(`grant "${id}" was already renewed as "${record.renewedById}"`, 'not_active');
     }
+    // A sensitive capability is renewed by its grantor only: a subject who
+    // could extend their own grant would hold it for as long as they liked.
+    if (record.sensitive && actor !== record.grantedBy) {
+      throw new AuthorizationError(
+        `"${actor}" is not authorized to renew sensitive grant "${id}" (only the original grantor may)`,
+        'unauthorized_actor',
+      );
+    }
     if (actor !== record.grantedBy && actor !== record.subjectAddress) {
       throw new AuthorizationError(
         `"${actor}" is not authorized to renew grant "${id}" (only the grantor or the subject may)`,
@@ -132,6 +189,7 @@ export class AuthorizationService {
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
       throw new AuthorizationError('ttlMs must be a positive number', 'invalid_expiry');
     }
+    if (record.sensitive) this.assertSensitiveTtl(ttlMs);
 
     // Mark the true current state before creating the replacement, so an
     // expired-but-not-yet-cleaned record is recorded as Expired rather than
@@ -151,6 +209,7 @@ export class AuthorizationService {
       renewedById: null,
       revokedAt: null,
       revokedBy: null,
+      sensitive: record.sensitive,
       audit: [{ at: nowIso, event: 'granted', actor, note: `renewed from ${record.id}` }],
     };
 

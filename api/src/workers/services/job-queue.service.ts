@@ -2,11 +2,13 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Optional,
   Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { RedisService } from '../../common/services/redis.service';
+import { CorrelationIdService, normalizeCorrelationId } from '../../common/services/correlation-id.service';
 import {
   Job,
   JobPayload,
@@ -27,8 +29,12 @@ import {
   ADMISSION_LOCK_ATTEMPTS,
   ADMISSION_LOCK_RETRY_MS,
   ADMISSION_LOCK_TTL_MS,
+  MAX_OPERATION_COST,
+  PressureLevel,
   QueueBackpressureException,
   QueueLimits,
+  classifyPressure,
+  computeAdaptiveRetryAfter,
   decideAdmission,
   resolveQueueLimits,
 } from './queue-backpressure';
@@ -57,6 +63,11 @@ export interface EnqueueOptions {
    * reserved headroom above the type and global bounds.
    */
   privileged?: boolean;
+  /**
+   * Optional relative cost weight (1..MAX_OPERATION_COST) for expensive
+   * operations (#699). Defaults to the job type's configured `costWeight`.
+   */
+  operationCost?: number;
 }
 
 export interface QueueTypeStatus {
@@ -64,11 +75,24 @@ export interface QueueTypeStatus {
   maxDepth: number;
   adminReserve: number;
   saturated: boolean;
+  costWeight: number;
+  weightedDepth: number;
+  maxCost: number;
+  utilization: number;
+  pressureLevel: PressureLevel;
 }
 
 export interface BackpressureStatus {
   enabled: boolean;
-  global: { depth: number; maxDepth: number; adminReserve: number; saturated: boolean };
+  highWatermarkRatio: number;
+  global: {
+    depth: number;
+    maxDepth: number;
+    adminReserve: number;
+    saturated: boolean;
+    utilization: number;
+    pressureLevel: PressureLevel;
+  };
   types: Record<JobType, QueueTypeStatus>;
 }
 
@@ -91,12 +115,27 @@ export class JobQueueService {
   private readonly limits: QueueLimits;
   private readonly idempotencyTtlSeconds: number;
 
-  constructor(private readonly redis: RedisService) {
+  constructor(
+    private readonly redis: RedisService,
+    @Optional() private readonly correlation?: CorrelationIdService,
+  ) {
     this.limits = resolveQueueLimits();
     this.idempotencyTtlSeconds = positiveInt(
       process.env.JOB_IDEMPOTENCY_TTL_SECONDS,
       IDEMPOTENCY_TTL_SECONDS,
     );
+  }
+
+  /**
+   * The id a new job carries for its whole life, retries and dead-lettering
+   * included (#657): the producer's explicit id if valid, else the id of the
+   * request (or job) that is enqueuing it, else a new one.
+   */
+  private correlationIdFor(payload: { correlationId?: string }): string {
+    const explicit = normalizeCorrelationId(payload.correlationId);
+    if (explicit) return explicit;
+    const active = normalizeCorrelationId(this.correlation?.getContext()?.correlationId);
+    return active ?? crypto.randomUUID();
   }
 
   /**
@@ -112,6 +151,18 @@ export class JobQueueService {
   ): Promise<Job> {
     // Reject malformed payloads before any state is written (#malformed-fixtures).
     validateJobPayload(payload);
+
+    if (options.operationCost !== undefined) {
+      if (
+        !Number.isInteger(options.operationCost) ||
+        options.operationCost < 1 ||
+        options.operationCost > MAX_OPERATION_COST
+      ) {
+        throw new BadRequestException(
+          `operationCost must be an integer between 1 and ${MAX_OPERATION_COST}`,
+        );
+      }
+    }
 
     // Replay suppression: a captured (type,data,key) request must return the
     // original job rather than enqueue a second one. The pre-check is an
@@ -139,23 +190,29 @@ export class JobQueueService {
         throw new BadRequestException(`Unknown job type: ${payload.type}`);
       }
 
-      let depths = await this.readDepths(payload.type, userId);
+      const operationCost = options.operationCost ?? typeLimit.costWeight;
+      let depths = await this.readDepths(payload.type, userId, typeLimit.costWeight, operationCost);
       let decision = decideAdmission(this.limits, payload.type, depths, privileged);
       if (!decision.admitted) {
         // Indexes are cleaned up best-effort on completion; drop stale ids
         // (expired or finished jobs) before turning a caller away.
         await this.pruneIndexes(payload.type, userId);
-        depths = await this.readDepths(payload.type, userId);
+        depths = await this.readDepths(payload.type, userId, typeLimit.costWeight, operationCost);
         decision = decideAdmission(this.limits, payload.type, depths, privileged);
       }
       if (!decision.admitted) {
+        const retryAfterSeconds = computeAdaptiveRetryAfter(
+          typeLimit.retryAfterSeconds,
+          decision.depth ?? 0,
+          decision.limit ?? 1,
+        );
         this.logger.warn(
-          `Backpressure: rejected ${payload.type} job (scope=${decision.scope} depth=${decision.depth} limit=${decision.limit})`,
+          `Backpressure: rejected ${payload.type} job (scope=${decision.scope} depth=${decision.depth} limit=${decision.limit} retryAfter=${retryAfterSeconds}s)`,
         );
         throw new QueueBackpressureException(
           payload.type,
           decision.scope!,
-          typeLimit.retryAfterSeconds,
+          retryAfterSeconds,
           decision.depth,
           decision.limit,
         );
@@ -173,20 +230,39 @@ export class JobQueueService {
     for (const type of Object.values(JobType)) {
       const limit = this.limits.types[type];
       const depth = (await this.redis.sMembers(`${this.TYPE_INDEX_PREFIX}${type}`)).length;
+      const weightedDepth = depth * limit.costWeight;
+      const utilization = limit.maxDepth > 0 ? Number((depth / limit.maxDepth).toFixed(3)) : 1;
+      const pressureLevel = classifyPressure(depth, limit.maxDepth, this.limits.highWatermarkRatio);
       types[type] = {
         depth,
         maxDepth: limit.maxDepth,
         adminReserve: limit.adminReserve,
-        saturated: depth >= limit.maxDepth,
+        saturated: depth >= limit.maxDepth || weightedDepth >= limit.maxCost,
+        costWeight: limit.costWeight,
+        weightedDepth,
+        maxCost: limit.maxCost,
+        utilization,
+        pressureLevel,
       };
     }
+    const globalUtilization =
+      this.limits.globalMaxDepth > 0
+        ? Number((globalDepth / this.limits.globalMaxDepth).toFixed(3))
+        : 1;
     return {
       enabled: this.limits.enabled,
+      highWatermarkRatio: this.limits.highWatermarkRatio,
       global: {
         depth: globalDepth,
         maxDepth: this.limits.globalMaxDepth,
         adminReserve: this.limits.globalAdminReserve,
         saturated: globalDepth >= this.limits.globalMaxDepth,
+        utilization: globalUtilization,
+        pressureLevel: classifyPressure(
+          globalDepth,
+          this.limits.globalMaxDepth,
+          this.limits.highWatermarkRatio,
+        ),
       },
       types,
     };
@@ -206,11 +282,21 @@ export class JobQueueService {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  private async readDepths(type: JobType, userId?: string) {
+  private async readDepths(
+    type: JobType,
+    userId?: string,
+    costWeight?: number,
+    operationCost?: number,
+  ) {
+    const global = (await this.redis.sMembersOrThrow(this.QUEUE_KEY)).length;
+    const typeDepth = (await this.redis.sMembersOrThrow(`${this.TYPE_INDEX_PREFIX}${type}`)).length;
+    const user = userId ? (await this.redis.sMembersOrThrow(`${this.USER_INDEX_PREFIX}${userId}`)).length : 0;
     return {
-      global: (await this.redis.sMembersOrThrow(this.QUEUE_KEY)).length,
-      type: (await this.redis.sMembersOrThrow(`${this.TYPE_INDEX_PREFIX}${type}`)).length,
-      user: userId ? (await this.redis.sMembersOrThrow(`${this.USER_INDEX_PREFIX}${userId}`)).length : 0,
+      global,
+      type: typeDepth,
+      user,
+      ...(costWeight !== undefined ? { typeCost: typeDepth * costWeight } : {}),
+      ...(operationCost !== undefined ? { operationCost } : {}),
     };
   }
 
@@ -240,7 +326,7 @@ export class JobQueueService {
     admittedFor?: string,
     idemKey?: string,
   ): Promise<Job> {
-    let jobId = crypto.randomUUID();
+    const jobId = crypto.randomUUID();
     let idempotencyClaimed = false;
     const idempotencyStoreKey = idemKey ? `${this.IDEMPOTENCY_PREFIX}${idemKey}` : undefined;
 
@@ -270,7 +356,7 @@ export class JobQueueService {
       payload,
       retries: 0,
       maxRetries,
-      correlationId: payload.correlationId ?? crypto.randomUUID(),
+      correlationId: this.correlationIdFor(payload),
       createdAt: new Date(),
     };
     if (admittedFor) job.admittedFor = admittedFor;
@@ -461,13 +547,16 @@ export class JobQueueService {
         throw new ServiceUnavailableException('Recovery write failed; job left in dead letter');
       }
 
+      // Clear any stale processing lock BEFORE re-enqueueing; deleting it after
+      // sAdd(QUEUE_KEY) lets a worker claim the job first and then has its live
+      // processing lock deleted underneath it (caught by replay seed 3008, #698).
+      await this.redis.del(`${this.PROCESSING_KEY_PREFIX}${jobId}`);
       await this.redis.sRem(this.DEAD_LETTER_KEY, jobId);
-      await this.redis.sAdd(this.QUEUE_KEY, jobId);
       await this.redis.sAdd(`${this.TYPE_INDEX_PREFIX}${job.type}`, jobId);
       if (job.admittedFor) {
         await this.redis.sAdd(`${this.USER_INDEX_PREFIX}${job.admittedFor}`, jobId);
       }
-      await this.redis.del(`${this.PROCESSING_KEY_PREFIX}${jobId}`);
+      await this.redis.sAdd(this.QUEUE_KEY, jobId);
 
       await this.writeRecoveryAudit({
         jobId,

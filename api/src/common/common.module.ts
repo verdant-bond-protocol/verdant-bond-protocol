@@ -1,4 +1,4 @@
-import { Global, Module } from '@nestjs/common';
+import { Global, Module, MiddlewareConsumer, NestModule } from '@nestjs/common';
 import { NonceService } from './services/nonce.service';
 import { RedisService } from './services/redis.service';
 import { SigningKeyProvider } from './services/signing-key.provider';
@@ -16,8 +16,12 @@ import { TelemetryInterceptor } from './interceptors/telemetry.interceptor';
 import { QuotaService } from './services/quota.service';
 import { QuotaGuard } from './guards/quota.guard';
 import { OperationCancellationService } from './services/operation-cancellation.service';
+import { UrlContentAllowlistService } from './validation/url-content-allowlist';
 import { StellarModule } from '../stellar/stellar.module';
 import { QuotaController } from './quota.controller';
+import { CorrelationIdService } from './services/correlation-id.service';
+import { CorrelationIdInterceptor } from './interceptors/correlation-id.interceptor';
+import { CorrelationIdMiddleware } from './middleware/correlation-id.middleware';
 
 @Global()
 @Module({
@@ -27,13 +31,19 @@ import { QuotaController } from './quota.controller';
     NonceService, RedisService, SigningKeyProvider, ConfigService, KycStoreService,
     HolderIndexService, IntentService, IntentGuard, IdempotencyService,
     SearchIndexService, EnvConfigValidator, TelemetryService, TelemetryInterceptor,
-    QuotaService, QuotaGuard, OperationCancellationService
+    QuotaService, QuotaGuard, OperationCancellationService, UrlContentAllowlistService,
+    CorrelationIdService, CorrelationIdInterceptor
   ],
   exports: [
     NonceService, RedisService, SigningKeyProvider, ConfigService, KycStoreService,
     HolderIndexService, IntentService, IntentGuard, IdempotencyService,
     SearchIndexService, EnvConfigValidator, TelemetryService, TelemetryInterceptor,
-    QuotaService, QuotaGuard, OperationCancellationService
+    QuotaService, QuotaGuard, OperationCancellationService, UrlContentAllowlistService,
+    CorrelationIdService, CorrelationIdInterceptor
   ],
 })
-export class CommonModule {}
+export class CommonModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(CorrelationIdMiddleware).forRoutes('*');
+  }
+}

@@ -9,6 +9,8 @@
  * Usage:
  *   npm run release:gate
  *   npm run release:gate -- --json
+ *   npm run release:gate -- --readiness
+ *   npm run release:gate -- --readiness --retries=2 --json
  */
 import 'reflect-metadata';
 import { ConfigService } from '../src/config/config.service';
@@ -21,11 +23,47 @@ import { ReleaseGateStatus } from '../src/status/release-gate/release-gate.inter
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const isJson = args.includes('--json');
+  const isReadiness = args.includes('--readiness');
+  const retriesArg = args.find((a) => a.startsWith('--retries='));
+  const maxRpcRetries = retriesArg ? Number(retriesArg.split('=')[1]) : 2;
 
   const configService = new ConfigService();
   const stellarService = new StellarService();
   const contractService = new ContractService(stellarService, {} as any, configService);
   const releaseGateService = new ReleaseGateService(configService, contractService);
+
+  if (isReadiness) {
+    const report = await releaseGateService.evaluateReadinessGate({
+      forceRefresh: true,
+      maxRpcRetries: Number.isInteger(maxRpcRetries) ? maxRpcRetries : 2,
+    });
+    if (isJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log('\n================================================================================');
+      console.log('       VERDANT BOND PROTOCOL - RELEASE READINESS GATE CHECKS (#737)             ');
+      console.log('================================================================================');
+      console.log(`Evaluated At : ${report.evaluatedAt}`);
+      console.log(`Decision     : ${report.decision}`);
+      console.log(`Gate Status  : ${report.gateStatus}`);
+      console.log(`Audit Digest : ${report.auditDigest}`);
+      console.log('--------------------------------------------------------------------------------');
+      for (const check of report.checks) {
+        console.log(
+          `[${check.status.padEnd(7)}] ${check.id.padEnd(28)} (attempts: ${check.attempts}) - ${check.detail}`,
+        );
+      }
+      if (report.rollbackPlan.length > 0) {
+        console.log('--------------------------------------------------------------------------------');
+        console.log('ROLLBACK PLAN:');
+        for (const step of report.rollbackPlan) {
+          console.log(` ${step.order}. [${step.target}] ${step.action}`);
+        }
+      }
+      console.log('================================================================================\n');
+    }
+    process.exit(report.decision === 'GO' || report.decision === 'GO_WITH_BYPASS' ? 0 : 1);
+  }
 
   let evaluation;
   try {

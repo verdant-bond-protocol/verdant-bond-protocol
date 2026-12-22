@@ -59,8 +59,8 @@ describe('BondConsistencyChecker & Stale Position Detection (#630)', () => {
       const result = await checker.checkConsistency(positions, 1020, mockWallet);
 
       expect(result.isConsistent).toBe(true);
-      expect(result.issues).toHaveLength(0);
-      expect(result.guidanceList).toHaveLength(2);
+      expect(result.issues.length).toBe(0);
+      expect(result.guidanceList.length).toBe(2);
       expect(result.guidanceList.every((g) => g.status === 'FRESH')).toBe(true);
     });
   });
@@ -249,7 +249,7 @@ describe('BondConsistencyChecker & Stale Position Detection (#630)', () => {
   describe('PositionAutoRefreshManager', () => {
     it('registers callbacks and executes refresh upon detecting stale guidance', async () => {
       const manager = new PositionAutoRefreshManager(checker, 50);
-      const refreshCallback = jest.fn().mockResolvedValue(undefined);
+      const refreshCallback = jasmine.createSpy('refreshCallback').and.resolveTo(undefined);
 
       manager.registerRefreshCallback('bond_01', refreshCallback);
 

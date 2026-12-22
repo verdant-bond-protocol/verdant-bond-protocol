@@ -22,6 +22,9 @@ export enum ErrorCode {
   // ── Ownership transfer ────────────────────────────────────────────────────
   OWNERSHIP_TRANSFER_PENDING = 'OWNERSHIP_TRANSFER_PENDING',
   OWNERSHIP_TRANSFER_EXPIRED = 'OWNERSHIP_TRANSFER_EXPIRED',
+  OWNERSHIP_TRANSFER_NOT_FOUND = 'OWNERSHIP_TRANSFER_NOT_FOUND',
+  OWNERSHIP_TRANSFER_UNAUTHORIZED = 'OWNERSHIP_TRANSFER_UNAUTHORIZED',
+  OWNERSHIP_TRANSFER_INVALID = 'OWNERSHIP_TRANSFER_INVALID',
 
   // ── Secondary market ──────────────────────────────────────────────────────
   PRICE_IMPACT_EXCEEDED = 'PRICE_IMPACT_EXCEEDED',
@@ -186,6 +189,24 @@ export const ErrorTaxonomy: Record<ErrorCode, Omit<ErrorMetadata, 'code'>> = {
     safeMessage: 'The ownership transfer proposal has expired. Please initiate a new transfer.',
     remediationHint: 'The acceptance window (TTL ledgers) elapsed. Issue a fresh propose_admin call to restart the process.',
     remediation: 'Initiate a new ownership transfer; the previous proposal has expired.',
+  },
+  [ErrorCode.OWNERSHIP_TRANSFER_NOT_FOUND]: {
+    retryable: false,
+    safeMessage: 'The ownership transfer proposal was not found.',
+    remediationHint: 'Verify the transfer ID exists for the resource. It may have been created on a different resource or already removed by a cleanup job.',
+    remediation: 'Check the transfer ID and resource, then retry or initiate a new transfer.',
+  },
+  [ErrorCode.OWNERSHIP_TRANSFER_UNAUTHORIZED]: {
+    retryable: false,
+    safeMessage: 'You are not authorized to act on this ownership transfer.',
+    remediationHint: 'Only the current owner can initiate/cancel/retry and only the nominated owner can accept. Confirm actor identity.',
+    remediation: 'Use the owner account for initiate/cancel/retry, or the nominee account for accept.',
+  },
+  [ErrorCode.OWNERSHIP_TRANSFER_INVALID]: {
+    retryable: false,
+    safeMessage: 'The ownership transfer request is invalid.',
+    remediationHint: 'Validate target owner, TTL, and that the nominee differs from the current owner before submitting.',
+    remediation: 'Correct the transfer request fields and submit again.',
   },
 
   // ── Secondary market ────────────────────────────────────────────────────────

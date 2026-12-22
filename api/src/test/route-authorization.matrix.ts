@@ -74,6 +74,9 @@ export interface RouteAuthEntry {
 export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   // ---- Background jobs / recovery ----
   { controller: JobsController, method: 'enqueueJob', httpMethod: 'POST', path: 'api/v1/jobs/enqueue', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
+  { controller: JobsController, method: 'getWorkerStatus', httpMethod: 'GET', path: 'api/v1/jobs/worker/status', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
+  { controller: JobsController, method: 'pauseWorker', httpMethod: 'POST', path: 'api/v1/jobs/worker/pause', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: true },
+  { controller: JobsController, method: 'resumeWorker', httpMethod: 'POST', path: 'api/v1/jobs/worker/resume', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: true },
   { controller: JobsController, method: 'getJob', httpMethod: 'GET', path: 'api/v1/jobs/:jobId', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: JobsController, method: 'getQueueStatus', httpMethod: 'GET', path: 'api/v1/jobs/queue/status', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
   { controller: JobsController, method: 'getDeadLetterJobs', httpMethod: 'GET', path: 'api/v1/jobs/dead-letter/list', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
@@ -86,6 +89,10 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: AuthController, method: 'challenge', httpMethod: 'POST', path: 'auth/challenge', guards: [], role: 'public', mutation: true },
   { controller: AuthController, method: 'verify', httpMethod: 'POST', path: 'auth/verify', guards: [], role: 'public', mutation: true },
   { controller: AuthController, method: 'refresh', httpMethod: 'POST', path: 'auth/refresh', guards: [], role: 'public', mutation: true },
+  { controller: AuthController, method: 'logout', httpMethod: 'POST', path: 'auth/logout', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
+  { controller: AuthController, method: 'revokeSessions', httpMethod: 'POST', path: 'auth/sessions/revoke/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
+  { controller: AuthController, method: 'triggerSecurityEventInvalidation', httpMethod: 'POST', path: 'auth/sessions/security-event', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
+  { controller: AuthController, method: 'getSecurityEventHistory', httpMethod: 'GET', path: 'auth/sessions/security-events/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: AuthController, method: 'profile', httpMethod: 'GET', path: 'auth/profile', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: AuthController, method: 'getKyc', httpMethod: 'GET', path: 'auth/kyc/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   { controller: AuthController, method: 'updateKyc', httpMethod: 'POST', path: 'auth/kyc/:address', guards: [JwtAuthGuard], role: 'authenticated', mutation: true },
@@ -97,10 +104,14 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: BondsController, method: 'findOne', httpMethod: 'GET', path: 'bonds/:id', guards: [], role: 'public', mutation: false },
   { controller: BondsController, method: 'getBondDetail', httpMethod: 'GET', path: 'bonds/:id/detail', guards: [], role: 'public', mutation: false },
   { controller: BondsController, method: 'subscribe', httpMethod: 'POST', path: 'bonds/:id/subscribe', guards: [JwtAuthGuard, KycGuard], role: 'authenticated', mutation: true },
+  { controller: BondsController, method: 'cancelSubscription', httpMethod: 'POST', path: 'bonds/:id/subscribe/cancel', guards: [JwtAuthGuard, KycGuard], role: 'authenticated', mutation: true },
   { controller: BondsController, method: 'getHolders', httpMethod: 'GET', path: 'bonds/:id/holders', guards: [], role: 'public', mutation: false },
   { controller: BondsController, method: 'distributeCoupon', httpMethod: 'POST', path: 'bonds/:id/coupon', guards: [JwtAuthGuard, PermissionsGuard, IntentGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
   { controller: BondsController, method: 'distributeCouponBatch', httpMethod: 'POST', path: 'bonds/:id/coupon-batch', guards: [JwtAuthGuard, PermissionsGuard, IntentGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
   { controller: BondsController, method: 'getCouponBatchStatus', httpMethod: 'GET', path: 'bonds/:id/coupon-batch-status', guards: [], role: 'public', mutation: false },
+  { controller: BondsController, method: 'getDistributionBudget', httpMethod: 'GET', path: 'bonds/:id/distribution-budget', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
+  { controller: BondsController, method: 'overrideDistributionBudget', httpMethod: 'POST', path: 'bonds/:id/distribution-budget', guards: [JwtAuthGuard, PermissionsGuard, IntentGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
+  { controller: BondsController, method: 'resetDistributionBudget', httpMethod: 'POST', path: 'bonds/:id/distribution-budget/reset', guards: [JwtAuthGuard, PermissionsGuard, IntentGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
   { controller: BondsController, method: 'claimCredits', httpMethod: 'POST', path: 'bonds/:id/claim', guards: [JwtAuthGuard, KycGuard], role: 'authenticated', mutation: true },
   { controller: BondsController, method: 'getUndistributedTotal', httpMethod: 'GET', path: 'bonds/:id/undistributed', guards: [], role: 'public', mutation: false },
   { controller: BondsController, method: 'previewSubscribe', httpMethod: 'GET', path: 'bonds/:id/preview-subscribe', guards: [], role: 'public', mutation: false },
@@ -117,6 +128,9 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: BondsController, method: 'verifyRestore', httpMethod: 'POST', path: 'bonds/:id/verify-restore', guards: [], role: 'public', mutation: true },
   { controller: BondsController, method: 'restoreMaturedRecord', httpMethod: 'POST', path: 'bonds/:id/restore', guards: [], role: 'public', mutation: true },
   { controller: BondsController, method: 'getArchivalLifecycle', httpMethod: 'GET', path: 'bonds/:id/lifecycle', guards: [], role: 'public', mutation: false },
+  { controller: BondsController, method: 'evaluatePreDistributionReserve', httpMethod: 'POST', path: 'bonds/:id/reserve-alert/pre-distribution', guards: [JwtAuthGuard, PermissionsGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
+  { controller: BondsController, method: 'getPreDistributionReserveReadiness', httpMethod: 'GET', path: 'bonds/:id/reserve-alert/pre-distribution', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
+  { controller: BondsController, method: 'approvePreDistributionOverride', httpMethod: 'POST', path: 'bonds/:id/reserve-alert/override', guards: [JwtAuthGuard, PermissionsGuard], role: 'permissioned', permissions: [Permission.DISTRIBUTE_COUPON], mutation: true },
 
   // Oracle
   { controller: OracleController, method: 'submitReport', httpMethod: 'POST', path: 'oracle/reports', guards: [], role: 'wallet-header', mutation: true },
@@ -191,10 +205,12 @@ export const ROUTE_AUTHORIZATION_MATRIX: RouteAuthEntry[] = [
   { controller: MarketplaceController, method: 'runReconciliation', httpMethod: 'POST', path: 'marketplace/reconciliation/run', guards: [], role: 'wallet-header', mutation: true },
   { controller: MarketplaceController, method: 'listReconciliationMismatches', httpMethod: 'GET', path: 'marketplace/reconciliation/mismatches', guards: [], role: 'wallet-header', mutation: false },
   { controller: MarketplaceController, method: 'repairReconciliation', httpMethod: 'POST', path: 'marketplace/reconciliation/repair', guards: [], role: 'wallet-header', mutation: true },
-  // ---- Admin configuration (#408) ----
+  // ---- Admin configuration (#408, #720, #726) ----
   { controller: PolicyConfigController, method: 'getConfiguration', httpMethod: 'GET', path: 'admin/config/policy', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
   { controller: PolicyConfigController, method: 'updateConfiguration', httpMethod: 'PUT', path: 'admin/config/policy', guards: [JwtAuthGuard, AdminGuard, IntentGuard], role: 'admin', mutation: true },
   { controller: PolicyConfigController, method: 'rollback', httpMethod: 'POST', path: 'admin/config/policy/rollback', guards: [JwtAuthGuard, AdminGuard, IntentGuard], role: 'admin', mutation: true },
+  { controller: PolicyConfigController, method: 'previewPermissionDiff', httpMethod: 'POST', path: 'admin/config/policy/permission-diff/preview', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
+  { controller: PolicyConfigController, method: 'simulatePolicy', httpMethod: 'POST', path: 'admin/config/policy/simulate', guards: [JwtAuthGuard, AdminGuard], role: 'admin', mutation: false },
   // ---- Fees (#301); large-integer amount contract in fees.large-integer.contract.spec.ts ----
   { controller: FeesController, method: 'preview', httpMethod: 'POST', path: 'fees/preview', guards: [JwtAuthGuard], role: 'authenticated', mutation: false },
   // ---- Valuations (#204) & Quotes (#620) ----

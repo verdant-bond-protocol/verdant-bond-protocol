@@ -17,7 +17,13 @@ import {
 } from './interfaces/auth.interface';
 import { RateLimit } from '../common/decorators/rate-limit.decorator';
 import { SessionService } from './session.service';
-import { canRevokeSessions } from './session-revocation.interface';
+import {
+  canRevokeSessions,
+  canTriggerSecurityInvalidation,
+  SecurityEventInvalidationInput,
+  SecurityEventInvalidationRecord,
+  SYSTEM_SECURITY_ACTOR,
+} from './session-revocation.interface';
 
 interface UpdateKycBody {
   status: KycStatus;
@@ -90,6 +96,43 @@ export class AuthController {
     return { address, sessionVersion };
   }
 
+  /**
+   * Trigger security-event-driven session invalidation (#721).
+   * Supports self-service containment (`KEY_COMPROMISE`, `SUSPICIOUS_ACTIVITY`)
+   * on the caller's own wallet and full security-event invalidation for
+   * authorized operators. Enforced in both controller and service.
+   */
+  @Post('sessions/security-event')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  async triggerSecurityEventInvalidation(
+    @Body() body: SecurityEventInvalidationInput,
+    @Req() req: AuthenticatedRequest,
+  ): Promise<SecurityEventInvalidationRecord> {
+    if (!canTriggerSecurityInvalidation(req.user, body?.targetAddress, body?.eventType)) {
+      throw new ForbiddenException(
+        `Not authorized to trigger ${String(body?.eventType)} session invalidation`,
+      );
+    }
+    return this.sessions.invalidateOnSecurityEvent(body, req.user);
+  }
+
+  /**
+   * Inspect security-event session invalidation history for a wallet (#721).
+   * Restricted to the wallet owner or authorized session-revocation operators.
+   */
+  @Get('sessions/security-events/:address')
+  @UseGuards(JwtAuthGuard)
+  getSecurityEventHistory(
+    @Param('address') address: string,
+    @Req() req: AuthenticatedRequest,
+  ): SecurityEventInvalidationRecord[] {
+    if (!canRevokeSessions(req.user, address)) {
+      throw new ForbiddenException('You may only inspect security invalidation history for your own wallet');
+    }
+    return this.sessions.getSecurityInvalidationHistory(address, req.user);
+  }
+
   @Get('profile')
   @UseGuards(JwtAuthGuard)
   async profile(@Req() req: AuthenticatedRequest): Promise<KycProfileResponse> {
@@ -116,12 +159,33 @@ export class AuthController {
     @Req() req: AuthenticatedRequest,
   ): Promise<{ record: KycRecord; entry: KycAuditEntry; isNew: boolean }> {
     const actor = body.actor ?? req.user.walletAddress;
-    return this.kycService.transitionStatus(address, body.status, {
+    const result = await this.kycService.transitionStatus(address, body.status, {
       source: body.source ?? 'admin',
       actor,
       reason: body.reason ?? null,
       providerReference: body.providerReference ?? null,
       expiresAt: body.expiresAt ?? null,
     });
+
+    // Revoking or expiring KYC invalidates active sessions (#721) so stale
+    // JWT `kycStatus` claims cannot bypass compliance gates until token expiry.
+    if (
+      (body.status === KycStatus.REJECTED || body.status === KycStatus.EXPIRED) &&
+      typeof this.sessions.invalidateOnSecurityEvent === 'function'
+    ) {
+      const entryId = result?.entry?.id ?? `${address.toLowerCase()}:${body.status}`;
+      await this.sessions.invalidateOnSecurityEvent(
+        {
+          eventId: `kyc-revoked:${entryId}`,
+          eventType: 'KYC_REVOKED',
+          targetAddress: address,
+          scope: 'all_sessions',
+          reason: body.reason ?? `KYC status transitioned to ${body.status}`,
+        },
+        SYSTEM_SECURITY_ACTOR,
+      );
+    }
+
+    return result;
   }
 }

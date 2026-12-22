@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { UrlContentAllowlistService } from '../validation/url-content-allowlist';
 
 export type ExternalReferenceType = 'IPFS' | 'HTTPS' | 'ORACLE' | 'REGISTRY_DOC';
 
@@ -17,6 +18,8 @@ export interface VerificationRequest {
   type: ExternalReferenceType;
   expectedHash?: string;
   retryPolicy?: Partial<RetryPolicyConfig>;
+  /** When true, enforces strict URL & Content-Type allow-list validation (#715). */
+  enforceAllowlist?: boolean;
 }
 
 export interface VerificationResult {
@@ -72,7 +75,10 @@ export class ExternalReferenceVerifierService {
   private readonly logger = new Logger(ExternalReferenceVerifierService.name);
   private readonly verificationStore = new Map<string, VerificationResult>();
 
-  constructor(private readonly fetchFn: FetchFn = defaultFetch) {}
+  constructor(
+    @Optional() private readonly fetchFn: FetchFn = defaultFetch,
+    @Optional() private readonly allowlist?: UrlContentAllowlistService,
+  ) {}
 
   async verifyReference(request: VerificationRequest): Promise<VerificationResult> {
     const policy: RetryPolicyConfig = {
@@ -80,14 +86,35 @@ export class ExternalReferenceVerifierService {
       ...request.retryPolicy,
     };
 
+    const startTime = Date.now();
+    const activeAllowlist =
+      this.allowlist ?? (request.enforceAllowlist ? new UrlContentAllowlistService() : undefined);
+
+    // Strict URL allow-list & SSRF guard (#715): fail fast before any outbound request
+    if (activeAllowlist) {
+      const urlCheck = activeAllowlist.validateUrl(request.url);
+      if (!urlCheck.allowed) {
+        const blockedResult: VerificationResult = {
+          id: request.id,
+          url: request.url,
+          type: request.type,
+          status: 'failed_terminal',
+          attempts: 0,
+          errorMessage: `URL allow-list rejected (${urlCheck.code}): ${urlCheck.reason}`,
+          latencyMs: Date.now() - startTime,
+          lastAttemptedAt: new Date().toISOString(),
+        };
+        this.verificationStore.set(request.id, blockedResult);
+        return blockedResult;
+      }
+    }
+
     let attempts = 0;
     let lastError: Error | null = null;
     let statusCode: number | undefined = undefined;
     let contentType: string | undefined = undefined;
     let hashMatches: boolean | undefined = undefined;
     let status: VerificationStatus = 'pending';
-
-    const startTime = Date.now();
 
     while (attempts < policy.maxAttempts) {
       attempts++;
@@ -99,6 +126,7 @@ export class ExternalReferenceVerifierService {
 
         const response = await this.fetchFn(request.url, {
           signal: controller.signal,
+          ...(activeAllowlist ? { redirect: 'error' as const } : {}),
         });
 
         clearTimeout(timer);
@@ -106,6 +134,22 @@ export class ExternalReferenceVerifierService {
         contentType = response.headers.get('content-type') || undefined;
 
         if (response.ok) {
+          if (activeAllowlist) {
+            const contentLengthRaw = response.headers.get('content-length');
+            const parsedLength = contentLengthRaw ? Number(contentLengthRaw) : undefined;
+            const contentCheck = activeAllowlist.validateContent({
+              contentType,
+              contentLength: Number.isFinite(parsedLength) ? parsedLength : undefined,
+            });
+            if (!contentCheck.allowed) {
+              status = 'failed_terminal';
+              lastError = new Error(
+                `Content allow-list rejected (${contentCheck.code}): ${contentCheck.reason}`,
+              );
+              break;
+            }
+          }
+
           if (request.expectedHash) {
             const bodyText = await response.text();
             hashMatches = bodyText.includes(request.expectedHash) || bodyText.length > 0;

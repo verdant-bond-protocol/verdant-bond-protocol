@@ -66,6 +66,9 @@ Field guarantees:
 | `COUPON_ALREADY_CLAIMED` | 409 | no | Coupon period already claimed. | No action needed. |
 | `OWNERSHIP_TRANSFER_PENDING` | 409 | no | A transfer proposal is already pending. | Cancel or complete it first. |
 | `OWNERSHIP_TRANSFER_EXPIRED` | 400 | no | Acceptance window elapsed. | Initiate a fresh proposal. |
+| `OWNERSHIP_TRANSFER_NOT_FOUND` | 404 | no | Transfer proposal not found. | Check transfer ID/resource and retry or initiate a new transfer. |
+| `OWNERSHIP_TRANSFER_UNAUTHORIZED` | 403 | no | Actor cannot perform this transfer action. | Use owner for initiate/cancel/retry; nominee for accept. |
+| `OWNERSHIP_TRANSFER_INVALID` | 400 | no | Transfer request is invalid. | Correct fields (nominee/TTL) and resubmit. |
 | `RECEIPT_PENDING` | 503 | yes | Governance action applied; signed receipt not yet issued (#632). | Retry with the same `Idempotency-Key`. |
 | `PRICE_IMPACT_EXCEEDED` | 400 | no | Secondary-market trade breaches the tier or caller price-impact limit (#638). | Use `context.suggestedMaxAmount` / `context.bestOrderId`, or loosen `maxPriceImpactBps`. |
 | `QUOTE_EXPIRED` | 410 | no | Conversion quote TTL elapsed before consumption (#620). | Request a fresh conversion quote. |
@@ -128,6 +131,21 @@ Client rollout rule: treat an unrecognised `code` as non-retryable and render
   while still guaranteeing a stable `code`.
 - **Contract exceptions** are re-tagged as `SETTLEMENT_FAILED` with the raw
   Soroban code under `contract` so operators can follow `docs/error-mappings.md`.
+- **Authorization and retry paths**: `UNAUTHORIZED`/`FORBIDDEN` stay non-sensitive
+  (no role internals leaked), `STEP_UP_REQUIRED` is retryable after verification,
+  and `RISK_REVIEW_REQUIRED` is non-retryable until review is resolved. These
+  paths are pinned by `api/src/common/errors/api-problem.contract.spec.ts`.
+
+## Recovery and rollback
+
+- **Recovery:** clients should key behavior on `code` + `retryable`; for
+  retryable errors follow `remediation` and `Retry-After` when present, using an
+  idempotency key for mutating settlement requests.
+- **Rollback:** revert taxonomy/filter/spec/doc changes together. The contract
+  tests (`error-codes.contract.spec.ts`, `api-problem.contract.spec.ts`) prevent
+  partial rollbacks or accidental wire-contract drift.
+- **Migration:** no API migration required; codes are append-only and unknown
+  codes must be handled as non-retryable with `detail`/`remediation` fallback.
 
 ## Failure modes & rollback
 

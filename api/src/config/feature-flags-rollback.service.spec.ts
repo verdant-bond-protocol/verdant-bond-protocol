@@ -1,5 +1,11 @@
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { FeatureFlagsRollbackService, HealthMetric } from './feature-flags-rollback.service';
-import { FeatureFlag, FeatureFlagStatus, FeatureFlagsService } from './feature-flags.service';
+import {
+  FeatureFlag,
+  FeatureFlagStatus,
+  FeatureFlagsService,
+  FeatureRolloutActor,
+} from './feature-flags.service';
 
 describe('FeatureFlagsRollbackService', () => {
   let service: FeatureFlagsRollbackService;
@@ -23,10 +29,10 @@ describe('FeatureFlagsRollbackService', () => {
       const status = service.getRollbackStatus(FeatureFlag.ENABLE_SECONDARY_MARKET);
 
       expect(status?.healthMetrics).toContainEqual(
-        jasmine.objectContaining({ name: 'error_rate' }),
+        expect.objectContaining({ name: 'error_rate' }),
       );
       expect(status?.healthMetrics).toContainEqual(
-        jasmine.objectContaining({ name: 'p99_latency_ms' }),
+        expect.objectContaining({ name: 'p99_latency_ms' }),
       );
     });
   });
@@ -285,6 +291,74 @@ describe('FeatureFlagsRollbackService', () => {
 
       const status = service.getRollbackStatus(flag);
       expect(status?.rollbackReason).toContain('inconsistent_state_count');
+    });
+
+    it('rejects non-finite and negative health metric payloads without corrupting state', () => {
+      const flag = FeatureFlag.ENABLE_SECONDARY_MARKET;
+      expect(() =>
+        service.updateHealthMetrics(flag, [{ name: 'error_rate', value: Number.NaN }]),
+      ).toThrow(BadRequestException);
+      expect(() =>
+        service.updateHealthMetrics(flag, [{ name: 'p99_latency_ms', value: -10 }]),
+      ).toThrow(BadRequestException);
+      expect(service.getRollbackStatus(flag)?.healthMetrics[0].value).toBe(0);
+    });
+
+    it('enforces authorization, cooldown, staged canary recovery, and idempotent retry on authorizedReEnableAfterRollback', () => {
+      const adminActor: FeatureRolloutActor = { id: 'admin-1', role: 'maintainer' };
+      const investorActor: FeatureRolloutActor = { id: 'inv-1', role: 'investor' };
+      const flag = FeatureFlag.ENABLE_SECONDARY_MARKET;
+
+      const featureFlags = new FeatureFlagsService();
+      featureFlags.enableFeature(flag);
+      const rollback = new FeatureFlagsRollbackService(featureFlags);
+
+      // Trigger automatic rollback
+      rollback.updateHealthMetrics(flag, [{ name: 'error_rate', value: 20 }]);
+      expect(featureFlags.getAllFlags()[flag].status).toBe(FeatureFlagStatus.EMERGENCY);
+
+      // Restore healthy metrics
+      rollback.updateHealthMetrics(flag, [{ name: 'error_rate', value: 1 }]);
+
+      // Cooldown blocks premature recovery
+      const cooled = rollback.authorizedReEnableAfterRollback(flag, adminActor, {
+        cooldownMs: 60_000,
+        canaryMode: true,
+      });
+      expect(cooled.success).toBe(false);
+      expect(cooled.reason).toContain('cooldown');
+
+      // Unauthorized actor rejected BEFORE cooldown timing is leaked
+      expect(() =>
+        rollback.authorizedReEnableAfterRollback(flag, investorActor, {
+          cooldownMs: 60_000,
+          canaryMode: true,
+        }),
+      ).toThrow(ForbiddenException);
+
+      // Failing Soroban guardrail blocks recovery
+      expect(() =>
+        rollback.authorizedReEnableAfterRollback(flag, adminActor, {
+          canaryMode: true,
+          sorobanGuardrail: { contractVerified: false },
+        }),
+      ).toThrow(ConflictException);
+
+      // Authorized staged canary recovery with idempotent operationId succeeds
+      const first = rollback.authorizedReEnableAfterRollback(flag, adminActor, {
+        canaryMode: true,
+        operationId: 'recover-op-1',
+        sorobanGuardrail: { contractVerified: true, ledgerLagLedgers: 1 },
+      });
+      expect(first).toEqual({ success: true, replayed: false });
+      expect(featureFlags.getAllFlags()[flag].stage).toBe('CANARY');
+
+      const replay = rollback.authorizedReEnableAfterRollback(flag, adminActor, {
+        canaryMode: true,
+        operationId: 'recover-op-1',
+        sorobanGuardrail: { contractVerified: true, ledgerLagLedgers: 1 },
+      });
+      expect(replay).toEqual({ success: true, replayed: true });
     });
   });
 });

@@ -11,6 +11,9 @@ import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { IntentGuard } from '../common/guards/intent.guard';
 import { AdminGuard } from '../common/guards/admin.guard';
 import { KycGuard } from '../common/guards/kyc.guard';
+import { RiskGuard } from '../common/risk/risk.guard';
+import { RegulatorExportService } from '../bonds/regulator-export.service';
+import { CouponBacktestService } from '../bonds/coupon-backtest.service';
 
 describe('Data Export Endpoints', () => {
   let app: INestApplication;
@@ -43,6 +46,17 @@ describe('Data Export Endpoints', () => {
       providers: [
         { provide: ProjectsService, useValue: mockProjectsService },
         { provide: BondsService, useValue: mockBondsService },
+        {
+          provide: RegulatorExportService,
+          useValue: {
+            export: async (id: number) => ({
+              contentType: 'application/json',
+              filename: `bond-${id}.json`,
+              body: JSON.stringify(await mockBondsService.exportBond(id)),
+            }),
+          },
+        },
+        { provide: CouponBacktestService, useValue: { runBacktest: jest.fn() } },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -52,6 +66,8 @@ describe('Data Export Endpoints', () => {
       .overrideGuard(KycGuard)
       .useValue({ canActivate: () => true })
       .overrideGuard(IntentGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(RiskGuard)
       .useValue({ canActivate: () => true })
       .compile();
 

@@ -1,4 +1,4 @@
-import { Injectable, Logger, ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
@@ -113,6 +113,83 @@ export interface RetentionActor {
   isAdmin?: boolean;
 }
 
+export type RetentionEnforcementStatus =
+  | 'VERIFIED'
+  | 'DRIFT_DETECTED'
+  | 'FAILED'
+  | 'DEGRADED_HOLD_STORE';
+
+export type RetentionEnforcementFindingKind =
+  | 'EXPIRED_UNPURGED'
+  | 'MISSING_PROTECTED_RECORD'
+  | 'PLAN_ENFORCEMENT_MISMATCH'
+  | 'IO_ERROR';
+
+export interface RetentionEnforcementFinding {
+  type: DataType;
+  file: string;
+  kind: RetentionEnforcementFindingKind;
+  ageDays: number;
+  retentionDays: number;
+  detail: string;
+}
+
+export interface RetentionEnforcementBucketSummary {
+  totalFiles: number;
+  withinRetention: number;
+  heldProtected: number;
+  expiredUnpurged: number;
+  ioErrors: number;
+}
+
+export interface RetentionEnforcementVerificationOptions {
+  /** Optional pre-enforcement preview plan used to verify every planned delete/hold was honored. */
+  expectedPlan?: RetentionPlan;
+  /** When true, flags missing NEVER_EXPIRE records as a protected-record violation. */
+  requireProtectedRecords?: boolean;
+  /** Maximum attempts to load incident holds on transient repository failures (default: 1, max: 5). */
+  maxHoldLoadAttempts?: number;
+  /** Delay between hold-load retries in milliseconds (default: 0). */
+  retryDelayMs?: number;
+  /** Optional deterministic wall-clock timestamp in ms (defaults to Date.now()). */
+  now?: number;
+}
+
+export interface RetentionEnforcementVerificationReport {
+  verifiedAt: string;
+  status: RetentionEnforcementStatus;
+  retryable: boolean;
+  holdStoreDegraded: boolean;
+  holdLoadAttempts: number;
+  buckets: Record<DataType, RetentionEnforcementBucketSummary>;
+  summary: {
+    totalFilesChecked: number;
+    expiredUnpurgedCount: number;
+    missingProtectedCount: number;
+    planMismatchCount: number;
+    ioErrorCount: number;
+    heldProtectedCount: number;
+  };
+  findings: RetentionEnforcementFinding[];
+  /** Deterministic SHA-256 digest over policy thresholds, summary counts, and sorted findings. */
+  verificationDigest: string;
+}
+
+export interface VerifiedCleanupResult {
+  planBefore: RetentionPlan;
+  runReport: RetentionRunReport;
+  verification: RetentionEnforcementVerificationReport;
+}
+
+const AUTHORIZED_RETENTION_ROLES = new Set([
+  'compliance_officer',
+  'auditor',
+  'maintainer',
+  'admin',
+]);
+
+const MAX_HOLD_LOAD_ATTEMPTS = 5;
+
 /**
  * Evidence holds for one run: ids/subjects of unresolved incidents, or
  * `null` when they could not be loaded and every evidence file is held.
@@ -121,6 +198,7 @@ type EvidenceHolds = string[] | null;
 
 @Injectable()
 export class DataRetentionService {
+  private readonly inFlightDeletes = new Set<string>();
   private readonly logger = new Logger(DataRetentionService.name);
   private readonly dataDir: string;
   private readonly fileFs: typeof fs.promises;
@@ -338,6 +416,356 @@ export class DataRetentionService {
     };
   }
 
+  /**
+   * Verifies that data retention enforcement across all classified data types
+   * (`telemetry`, `exports`, `evidence`, `kyc`) matches policy invariants (#719).
+   *
+   * Paths:
+   *   - Normal: Scans all four buckets, confirms zero expired-unpurged drift,
+   *     verifies protected live stores / incident holds remain intact, and
+   *     reconciles against an optional pre-run `expectedPlan`.
+   *   - Failure: Reports `DRIFT_DETECTED` for unpurged expired records, `FAILED`
+   *     for I/O errors, missing protected records, or plan mismatches, and fails
+   *     closed (`DEGRADED_HOLD_STORE`) when the incident store is unreachable.
+   *   - Retry: Read-only and idempotent; supports bounded retries for transient
+   *     incident-hold repository failures (`maxHoldLoadAttempts`).
+   *   - Authorization: Enforces admin / auditor / compliance officer / maintainer
+   *     role before touching the filesystem.
+   *
+   * Time Complexity: O(F log F + E * U + P) where F = total files across all 4
+   *   buckets, E = expired evidence files, U = unique hold tokens, P = plan entries.
+   * Space Complexity: O(F + U + P).
+   */
+  async verifyRetentionEnforcement(
+    actor?: RetentionActor,
+    options: RetentionEnforcementVerificationOptions = {},
+  ): Promise<RetentionEnforcementVerificationReport> {
+    if (!this.isAuthorizedForRetentionVerification(actor)) {
+      throw new ForbiddenException(
+        'Admin, Maintainer, Auditor, or Compliance Officer role required for retention enforcement verification',
+      );
+    }
+
+    const maxAttempts = options.maxHoldLoadAttempts ?? 1;
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_HOLD_LOAD_ATTEMPTS) {
+      throw new BadRequestException(
+        `maxHoldLoadAttempts must be an integer between 1 and ${MAX_HOLD_LOAD_ATTEMPTS}`,
+      );
+    }
+    const retryDelayMs = options.retryDelayMs ?? 0;
+    if (!Number.isFinite(retryDelayMs) || retryDelayMs < 0) {
+      throw new BadRequestException('retryDelayMs must be a non-negative number');
+    }
+
+    const now = options.now ?? Date.now();
+    const { holds, attempts: holdLoadAttempts } = await this.loadEvidenceHoldsWithRetry(
+      maxAttempts,
+      retryDelayMs,
+    );
+    const holdStoreDegraded = holds === null;
+    const uniqueHolds = holds === null ? null : Array.from(new Set(holds));
+    const exactHoldSet = uniqueHolds === null ? null : new Set(uniqueHolds);
+
+    const planIndex = new Map<string, RetentionPlanEntry>();
+    if (options.expectedPlan) {
+      for (const entry of options.expectedPlan.entries) {
+        planIndex.set(`${entry.type}\u0000${entry.file}`, entry);
+      }
+    }
+
+    const buckets = {} as Record<DataType, RetentionEnforcementBucketSummary>;
+    const findings: RetentionEnforcementFinding[] = [];
+    const seenFiles = new Set<string>();
+
+    let totalFilesChecked = 0;
+    let expiredUnpurgedCount = 0;
+    let missingProtectedCount = 0;
+    let planMismatchCount = 0;
+    let ioErrorCount = 0;
+    let heldProtectedCount = 0;
+
+    for (const type of Object.values(DataType)) {
+      const bucket: RetentionEnforcementBucketSummary = {
+        totalFiles: 0,
+        withinRetention: 0,
+        heldProtected: 0,
+        expiredUnpurged: 0,
+        ioErrors: 0,
+      };
+      buckets[type] = bucket;
+
+      const dirPath = path.join(this.dataDir, type);
+      const listed = await this.listFilesChecked(dirPath);
+      if (listed.error) {
+        bucket.ioErrors++;
+        ioErrorCount++;
+        findings.push({
+          type,
+          file: '.',
+          kind: 'IO_ERROR',
+          ageDays: 0,
+          retentionDays: RETENTION_DAYS[type],
+          detail: `Failed to inspect ${type} directory: ${listed.error}`,
+        });
+        continue;
+      }
+
+      const sortedFiles = [...listed.files].sort(compareNames);
+      for (const file of sortedFiles) {
+        const filePath = path.join(dirPath, file);
+        let ageDays: number;
+        try {
+          const stats = await this.fileFs.stat(filePath);
+          if (!stats.isFile()) continue;
+          ageDays = (now - stats.mtimeMs) / DAY_MS;
+        } catch (err) {
+          bucket.ioErrors++;
+          ioErrorCount++;
+          findings.push({
+            type,
+            file,
+            kind: 'IO_ERROR',
+            ageDays: 0,
+            retentionDays: RETENTION_DAYS[type],
+            detail: `Unable to stat file during verification: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          continue;
+        }
+
+        const fileKey = `${type}\u0000${file}`;
+        seenFiles.add(fileKey);
+        bucket.totalFiles++;
+        totalFilesChecked++;
+
+        const retentionDays = RETENTION_DAYS[type];
+        const planned = planIndex.get(fileKey);
+
+        if (ageDays <= retentionDays) {
+          bucket.withinRetention++;
+          continue;
+        }
+
+        const isNeverExpire = Boolean(NEVER_EXPIRE[type]?.has(file));
+        const isEvidenceHeld =
+          type === DataType.EVIDENCE && this.isHeldFast(file, uniqueHolds, exactHoldSet);
+
+        if (isNeverExpire || isEvidenceHeld) {
+          bucket.heldProtected++;
+          heldProtectedCount++;
+          continue;
+        }
+
+        bucket.expiredUnpurged++;
+        expiredUnpurgedCount++;
+        findings.push({
+          type,
+          file,
+          kind: planned?.action === 'delete' ? 'PLAN_ENFORCEMENT_MISMATCH' : 'EXPIRED_UNPURGED',
+          ageDays: roundAge(ageDays),
+          retentionDays,
+          detail:
+            planned?.action === 'delete'
+              ? `File planned for deletion (${roundAge(ageDays)}d > ${retentionDays}d) is still present after enforcement`
+              : `Expired file (${roundAge(ageDays)}d > ${retentionDays}d) has not been purged`,
+        });
+        if (planned?.action === 'delete') {
+          planMismatchCount++;
+        }
+      }
+
+      if (options.requireProtectedRecords && NEVER_EXPIRE[type]) {
+        for (const protectedFile of NEVER_EXPIRE[type]!) {
+          if (!seenFiles.has(`${type}\u0000${protectedFile}`)) {
+            missingProtectedCount++;
+            findings.push({
+              type,
+              file: protectedFile,
+              kind: 'MISSING_PROTECTED_RECORD',
+              ageDays: 0,
+              retentionDays: RETENTION_DAYS[type],
+              detail: `Required live store record ${protectedFile} is missing from ${type}`,
+            });
+          }
+        }
+      }
+    }
+
+    // Verify planned protected/held entries were not accidentally deleted during enforcement.
+    if (options.expectedPlan) {
+      for (const entry of options.expectedPlan.entries) {
+        if (entry.action === 'never-expire' || entry.action === 'evidence-hold') {
+          const key = `${entry.type}\u0000${entry.file}`;
+          if (!seenFiles.has(key)) {
+            if (entry.action === 'never-expire') {
+              missingProtectedCount++;
+            }
+            planMismatchCount++;
+            findings.push({
+              type: entry.type,
+              file: entry.file,
+              kind:
+                entry.action === 'never-expire'
+                  ? 'MISSING_PROTECTED_RECORD'
+                  : 'PLAN_ENFORCEMENT_MISMATCH',
+              ageDays: entry.ageDays,
+              retentionDays: RETENTION_DAYS[entry.type],
+              detail: `Protected file (${entry.action}) from pre-enforcement plan is missing after enforcement`,
+            });
+          }
+        }
+      }
+    }
+
+    findings.sort(
+      (a, b) =>
+        compareNames(a.type, b.type) ||
+        compareNames(a.file, b.file) ||
+        compareNames(a.kind, b.kind),
+    );
+
+    let status: RetentionEnforcementStatus = 'VERIFIED';
+    if (ioErrorCount > 0 || missingProtectedCount > 0 || planMismatchCount > 0) {
+      status = 'FAILED';
+    } else if (expiredUnpurgedCount > 0) {
+      status = 'DRIFT_DETECTED';
+    } else if (holdStoreDegraded) {
+      status = 'DEGRADED_HOLD_STORE';
+    }
+
+    const retryable =
+      status === 'DEGRADED_HOLD_STORE' ||
+      status === 'DRIFT_DETECTED' ||
+      (status === 'FAILED' && missingProtectedCount === 0);
+
+    const summary = {
+      totalFilesChecked,
+      expiredUnpurgedCount,
+      missingProtectedCount,
+      planMismatchCount,
+      ioErrorCount,
+      heldProtectedCount,
+    };
+
+    const verificationDigest = this.computeVerificationDigest(
+      status,
+      holdStoreDegraded,
+      summary,
+      findings,
+    );
+
+    return {
+      verifiedAt: new Date(now).toISOString(),
+      status,
+      retryable,
+      holdStoreDegraded,
+      holdLoadAttempts,
+      buckets,
+      summary,
+      findings,
+      verificationDigest,
+    };
+  }
+
+  /**
+   * Executes a full preview -> enforce -> verify vertical slice (#719).
+   * Authorization is checked before any read or write occurs.
+   */
+  async runVerifiedCleanup(
+    actor?: RetentionActor,
+    options: Omit<RetentionEnforcementVerificationOptions, 'expectedPlan'> = {},
+  ): Promise<VerifiedCleanupResult> {
+    if (!this.isAuthorizedForRetentionVerification(actor)) {
+      throw new ForbiddenException(
+        'Admin, Maintainer, Auditor, or Compliance Officer role required to execute verified retention cleanup',
+      );
+    }
+
+    const planBefore = await this.previewCleanup();
+    const runReport = await this.runCleanupJob();
+    const verification = await this.verifyRetentionEnforcement(actor, {
+      ...options,
+      expectedPlan: planBefore,
+    });
+
+    return { planBefore, runReport, verification };
+  }
+
+  private isAuthorizedForRetentionVerification(actor?: RetentionActor): boolean {
+    if (!actor) return false;
+    if (actor.isAdmin === true) return true;
+    return Boolean(
+      actor.roles?.some((role) => AUTHORIZED_RETENTION_ROLES.has(role.toLowerCase())),
+    );
+  }
+
+  private async listFilesChecked(dirPath: string): Promise<{ files: string[]; error?: string }> {
+    try {
+      const stats = await this.fileFs.stat(dirPath);
+      if (!stats.isDirectory()) return { files: [] };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { files: [] };
+      }
+      return { files: [], error: err instanceof Error ? err.message : String(err) };
+    }
+
+    try {
+      const files = await this.fileFs.readdir(dirPath);
+      return { files };
+    } catch (err) {
+      return { files: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private isHeldFast(
+    filename: string,
+    uniqueHolds: string[] | null,
+    exactHoldSet: Set<string> | null,
+  ): boolean {
+    if (uniqueHolds === null || exactHoldSet === null) return true;
+    if (exactHoldSet.has(filename)) return true;
+    return uniqueHolds.some((key) => filename.includes(key));
+  }
+
+  private async loadEvidenceHoldsWithRetry(
+    maxAttempts: number,
+    retryDelayMs: number,
+  ): Promise<{ holds: EvidenceHolds; attempts: number }> {
+    let attempts = 0;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      attempts = attempt;
+      const holds = await this.loadEvidenceHolds();
+      if (holds !== null) {
+        return { holds, attempts };
+      }
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+    }
+    return { holds: null, attempts };
+  }
+
+  private computeVerificationDigest(
+    status: RetentionEnforcementStatus,
+    holdStoreDegraded: boolean,
+    summary: RetentionEnforcementVerificationReport['summary'],
+    findings: RetentionEnforcementFinding[],
+  ): string {
+    const payload = JSON.stringify({
+      policy: RETENTION_DAYS,
+      status,
+      holdStoreDegraded,
+      summary,
+      findings: findings.map((f) => ({
+        type: f.type,
+        file: f.file,
+        kind: f.kind,
+        retentionDays: f.retentionDays,
+      })),
+    });
+    return createHash('sha256').update(payload).digest('hex');
+  }
+
   /** Missing/unreadable directories contribute no files, as in enforcement. */
   private async listFiles(dirPath: string): Promise<string[]> {
     try {
@@ -392,9 +820,15 @@ export class DataRetentionService {
           continue;
         }
 
-        this.logger.log(`Deleting expired ${type} record: ${file} (Age: ${ageInDays.toFixed(1)} days)`);
-        await this.fileFs.unlink(filePath);
-        result.deleted++;
+        if (this.inFlightDeletes.has(filePath)) continue;
+        this.inFlightDeletes.add(filePath);
+        try {
+          this.logger.log(`Deleting expired ${type} record: ${file} (Age: ${ageInDays.toFixed(1)} days)`);
+          await this.fileFs.unlink(filePath);
+          result.deleted++;
+        } finally {
+          this.inFlightDeletes.delete(filePath);
+        }
       } catch (err) {
         // Already removed by a concurrent or earlier run: the goal is met.
         if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
