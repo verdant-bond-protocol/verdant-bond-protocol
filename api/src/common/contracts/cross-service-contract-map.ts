@@ -229,8 +229,9 @@ export const CROSS_SERVICE_CONTRACT_MAP: Record<string, ServiceContract> = {
  */
 export function validateCrossServiceEvent(
   event: CrossServiceDomainEvent,
+  map: Record<string, ServiceContract> = CROSS_SERVICE_CONTRACT_MAP,
 ): ContractValidationResult {
-  const contract = CROSS_SERVICE_CONTRACT_MAP[event.eventName];
+  const contract = map[event.eventName];
   if (!contract) {
     return {
       valid: false,

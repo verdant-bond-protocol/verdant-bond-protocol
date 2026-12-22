@@ -30,6 +30,10 @@ import {
   ReleaseReadinessHistoryEntry,
 } from './release-gate/release-gate.interface';
 import { ReleaseGateBypassDto } from './release-gate/dto/release-gate-bypass.dto';
+import { RecoveryEvidenceDto } from './release-gate/dto/recovery-evidence.dto';
+import { RecoveryEvidenceService, RecoveryEvidenceSubmitResult } from '../release/recovery-evidence.service';
+import { RecoveryEvidenceRecord } from '../release/recovery-evidence';
+import { EventSchemaDriftOverview, EventSchemaDriftService } from '../common/contracts/event-schema-drift.service';
 
 /** An admin-facing window: the record plus its derived schedule state. */
 type MaintenanceWindowView = MaintenanceWindowRecord & { status: MaintenanceWindowStatus };
@@ -49,6 +53,8 @@ export class StatusController {
   constructor(
     private readonly status: StatusService,
     private readonly releaseGate: ReleaseGateService,
+    private readonly recoveryEvidence: RecoveryEvidenceService,
+    private readonly schemaDrift: EventSchemaDriftService,
   ) {}
 
   /** Public, unauthenticated status feed (issue #303 & #370). No guard: this is meant to be embeddable on a public status page. */
@@ -138,7 +144,13 @@ export class StatusController {
   @HttpCode(HttpStatus.OK)
   evaluateReleaseReadinessGate(
     @Req() req: AuthenticatedRequest,
-    @Body() body?: { releaseMigrationIds?: string[]; maxRpcRetries?: number; maxDryRunAgeMs?: number },
+    @Body()
+    body?: {
+      releaseMigrationIds?: string[];
+      maxRpcRetries?: number;
+      maxDryRunAgeMs?: number;
+      maxEvidenceAgeMs?: number;
+    },
   ): Promise<ReleaseReadinessGateReport> {
     return this.releaseGate.evaluateReadinessGate(
       {
@@ -146,6 +158,7 @@ export class StatusController {
         releaseMigrationIds: body?.releaseMigrationIds,
         maxRpcRetries: body?.maxRpcRetries,
         maxDryRunAgeMs: body?.maxDryRunAgeMs,
+        maxEvidenceAgeMs: body?.maxEvidenceAgeMs,
         requireAuth: true,
       },
       req.user,
@@ -160,6 +173,41 @@ export class StatusController {
   @RequirePermissions(Permission.MANAGE_INCIDENTS)
   getReleaseReadinessHistory(@Req() req: AuthenticatedRequest): ReleaseReadinessHistoryEntry[] {
     return this.releaseGate.getReadinessHistory(req.user);
+  }
+
+  /**
+   * Record rollback-drill or snapshot-restore evidence for a release migration (#688).
+   * Idempotent per evidenceId: an identical resubmission returns `replayed: true`;
+   * reusing an id with different content is 409.
+   */
+  @Post('release-gate/recovery-evidence')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  @HttpCode(HttpStatus.OK)
+  submitRecoveryEvidence(
+    @Body() dto: RecoveryEvidenceDto,
+    @Req() req: AuthenticatedRequest,
+  ): RecoveryEvidenceSubmitResult {
+    return this.recoveryEvidence.submit(req.user, dto);
+  }
+
+  /** Recorded recovery evidence, newest first (#688). */
+  @Get('release-gate/recovery-evidence')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  listRecoveryEvidence(
+    @Req() req: AuthenticatedRequest,
+    @Query('migrationId') migrationId?: string,
+  ): RecoveryEvidenceRecord[] {
+    return this.recoveryEvidence.list(req.user, migrationId);
+  }
+
+  /** Static (baseline) and runtime (observed) event schema drift (#541). */
+  @Get('event-schema-drift')
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions(Permission.MANAGE_INCIDENTS)
+  getEventSchemaDrift(@Req() req: AuthenticatedRequest): EventSchemaDriftOverview {
+    return this.schemaDrift.overview(req.user);
   }
 
   @Post('maintenance')

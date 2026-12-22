@@ -1,5 +1,7 @@
 import { Permission, Role } from '../../auth/rbac';
 import { ReleaseReadinessReport } from '../../migrations/release-readiness';
+import type { RecoveryEvidenceReport } from '../../release/recovery-evidence';
+import type { SchemaDriftReport } from '../../common/contracts/event-schema-drift';
 
 export const SUPPORTED_CONTRACT_SCHEMA_VERSION = 1;
 export const SUPPORTED_API_SCHEMA_VERSION = 1;
@@ -75,7 +77,9 @@ export type ReleaseReadinessCheckCategory =
   | 'contract_schema'
   | 'storage_fixtures'
   | 'migration_readiness'
-  | 'protocol_state';
+  | 'protocol_state'
+  | 'recovery_evidence'
+  | 'event_schema';
 
 export type ReleaseReadinessCheckStatus = 'PASS' | 'FAIL' | 'WARN' | 'SKIPPED';
 
@@ -113,6 +117,8 @@ export interface ReleaseReadinessGateOptions {
   releaseMigrationIds?: string[];
   /** Override migration dry-run freshness window in ms. */
   maxDryRunAgeMs?: number;
+  /** Override recovery evidence freshness window in ms (#688, default 7 days). */
+  maxEvidenceAgeMs?: number;
   /** Require explicit actor authorization even for non-forced evaluations. */
   requireAuth?: boolean;
 }
@@ -137,6 +143,10 @@ export interface ReleaseReadinessGateReport {
   warnings: ReleaseReadinessCheck[];
   contractEvaluation: ReleaseGateEvaluation;
   migrationReadiness?: ReleaseReadinessReport;
+  /** Present when RecoveryEvidenceService is wired (#688). */
+  recoveryEvidence?: RecoveryEvidenceReport;
+  /** Static event schema drift vs. committed baseline (#541). */
+  eventSchemaDrift?: SchemaDriftReport;
   rollbackPlan: ReleaseReadinessRollbackStep[];
   bypass?: ReleaseGateBypassInfo;
   auditDigest: string;
