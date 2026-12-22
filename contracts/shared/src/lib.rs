@@ -4,6 +4,7 @@ mod errors;
 mod jurisdiction_versioning;
 mod liability_reserve_alert;
 mod methodology_snapshot;
+mod scoped_pause;
 mod settlement_reconciliation;
 mod types;
 pub use coupon_pause::*;
@@ -11,6 +12,7 @@ pub use errors::*;
 pub use jurisdiction_versioning::*;
 pub use liability_reserve_alert::*;
 pub use methodology_snapshot::*;
+pub use scoped_pause::*;
 pub use settlement_reconciliation::*;
 pub use types::*;
 

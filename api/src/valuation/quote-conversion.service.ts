@@ -77,8 +77,8 @@ export class QuoteConversionService {
       }
     }
 
-    const now = input.now ?? new Date();
     const rate = await this.rateSource.getRate(baseCurrency, quoteCurrency);
+    const now = input.now ?? new Date();
     this.validateRateSample(rate, now);
 
     const num = this.parsePositiveBoundedBigInt(rate.rateNumerator, 'rateNumerator', this.config.maxRateValue);

@@ -38,7 +38,7 @@ describe('order timestamp validation (#772)', () => {
 
   it('rejects an already expired order', () => {
     expect(findOrderTimestampViolation({ signedAt: NOW - 2 * HOUR, expiresAt: NOW - HOUR }, NOW)?.code).toBe(
-      'ORDER_EXPIRES_BEFORE_SIGNED',
+      'ORDER_EXPIRED',
     );
     expect(findOrderTimestampViolation({ signedAt: NOW - MINUTE, expiresAt: NOW - 1 }, NOW)?.code).toBe(
       'ORDER_EXPIRED',
@@ -61,9 +61,11 @@ describe('order timestamp validation (#772)', () => {
   });
 
   it('assertOrderTimestamps throws BadRequestException with the stable code', () => {
-    expect(() => assertOrderTimestamps({ signedAt: NOW, expiresAt: NOW - 1 }, NOW)).toThrow(BadRequestException);
+    expect(() => assertOrderTimestamps({ signedAt: NOW - MINUTE, expiresAt: NOW - 1 }, NOW)).toThrow(
+      BadRequestException,
+    );
     try {
-      assertOrderTimestamps({ signedAt: NOW, expiresAt: NOW - 1 }, NOW);
+      assertOrderTimestamps({ signedAt: NOW - MINUTE, expiresAt: NOW - 1 }, NOW);
     } catch (err: any) {
       expect(err.getResponse().code).toBe('ORDER_EXPIRED');
     }

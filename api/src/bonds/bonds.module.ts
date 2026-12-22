@@ -13,6 +13,7 @@ import { PreDistributionReserveAlertService } from './pre-distribution-reserve-a
 import { SubscriptionCancellationService } from './subscription-cancellation.service';
 import { HolderDistributionBudgetService } from './holder-distribution-budget.service';
 import { CouponBacktestService } from './coupon-backtest.service';
+import { MaturityPreviewService } from './maturity-preview.service';
 
 @Module({
   imports: [OracleModule, ComplianceModule],
@@ -29,6 +30,7 @@ import { CouponBacktestService } from './coupon-backtest.service';
     SubscriptionCancellationService,
     HolderDistributionBudgetService,
     CouponBacktestService,
+    MaturityPreviewService,
   ],
   exports: [
     BondsService,
@@ -42,6 +44,7 @@ import { CouponBacktestService } from './coupon-backtest.service';
     SubscriptionCancellationService,
     HolderDistributionBudgetService,
     CouponBacktestService,
+    MaturityPreviewService,
   ],
 })
 export class BondsModule {}
