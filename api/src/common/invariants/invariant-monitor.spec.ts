@@ -57,6 +57,19 @@ describe('InvariantMonitor (#562)', () => {
       ]);
       expect(report.statuses[1].code).toBe('INV-001');
     });
+
+    it('classifies malformed accounting data as a violation without retrying', async () => {
+      const check = jest.fn(() =>
+        bondLifecycleInvariants.subscribedDoesNotExceedSupply('not-an-integer', '100'),
+      );
+      const monitor = new InvariantMonitor([{ id: 'malformed-supply', check }], { maxAttempts: 3 });
+
+      const report = await monitor.run(ADMIN, T0);
+
+      expect(report.statuses[0]).toMatchObject({ health: 'violated', code: 'INV-001' });
+      expect(report.errored).toBe(0);
+      expect(check).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('violations', () => {

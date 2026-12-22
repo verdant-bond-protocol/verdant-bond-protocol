@@ -162,6 +162,12 @@ describe('Domain Invariant Test Suite (#262)', () => {
       expect(result.passed).toBe(false);
       expect(result.message).toContain('exceeds');
     });
+
+    it('reports malformed supply data as a violation', async () => {
+      const result = await bondLifecycleInvariants.subscribedDoesNotExceedSupply('bad-data', '10000');
+      expect(result).toMatchObject({ passed: false, code: 'INV-001' });
+      expect(result.message).toContain('not a valid base-10 integer string');
+    });
   });
 
   describe('INV-002: maturityStatus matches bond lifecycle', () => {
@@ -244,6 +250,12 @@ describe('Domain Invariant Test Suite (#262)', () => {
       );
       expect(result.passed).toBe(false);
     });
+
+    it('reports malformed holder balances as violations', async () => {
+      const result = await ownershipInvariants.holderBalanceIsPositive('holder', '1.5');
+      expect(result).toMatchObject({ passed: false, code: 'INV-004' });
+      expect(result.message).toContain('not a valid base-10 integer string');
+    });
   });
 
   describe('INV-005: sum of holder balances equals totalSubscribed', () => {
@@ -261,6 +273,15 @@ describe('Domain Invariant Test Suite (#262)', () => {
         '10000',
       );
       expect(result.passed).toBe(false);
+    });
+
+    it('reports malformed holder data as a violation', async () => {
+      const result = await ownershipInvariants.holderBalancesSumEqualsTotalSubscribed(
+        { addr1: 'not-an-integer' },
+        '10000',
+      );
+      expect(result).toMatchObject({ passed: false, code: 'INV-005' });
+      expect(result.message).toContain('not a valid base-10 integer string');
     });
   });
 
