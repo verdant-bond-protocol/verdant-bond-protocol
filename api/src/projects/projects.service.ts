@@ -102,6 +102,7 @@ export class ProjectsService {
     const project = await this.buildProjectResponse(projectId);
 
     await this.redis.setEx(`project:${projectId}`, 300, JSON.stringify(project));
+    await this.indexProjectHex(projectId, project.metadataIpfsHash);
 
     return { ...project, transactionHash };
   }
@@ -248,10 +249,12 @@ export class ProjectsService {
     id: number,
     cid: string,
     kind: CertificationKind = 'document',
+    contentHash?: string,
   ): Promise<CertificationVersion> {
     if (!cid || typeof cid !== 'string') {
       throw new BadRequestException('Certification CID is required');
     }
+    const normalizedHash = this.normalizeContentHash(contentHash);
     return this.serializeCertificationWrite(id, async () => {
       const history = await this.getCertificationHistory(id);
       if (history.some((v) => v.cid === cid)) {
@@ -263,6 +266,7 @@ export class ProjectsService {
         previousCid: history.length > 0 ? history[history.length - 1].cid : null,
         kind,
         uploadedAt: new Date().toISOString(),
+        ...(normalizedHash ? { contentHash: normalizedHash } : {}),
       };
       await this.redis.set(
         `project:${id}:certifications`,
@@ -395,12 +399,14 @@ export class ProjectsService {
         existingCount++;
       } else {
         const previousCid = currentVersions.length > 0 ? currentVersions[currentVersions.length - 1].cid : null;
+        const normalizedHash = this.normalizeContentHash(dto.contentHash);
         const newVersion: CertificationVersion = {
           version: currentVersions.length + 1,
           cid,
           previousCid,
           kind: dto.kind ?? 'document',
           uploadedAt: new Date().toISOString(),
+          ...(normalizedHash ? { contentHash: normalizedHash } : {}),
         };
         currentVersions.push(newVersion);
         existingCidSet.add(cid);
@@ -738,6 +744,24 @@ export class ProjectsService {
       servedByCache: false,
       failureCount: 1,
     };
+  }
+
+  private normalizeContentHash(contentHash?: string): string | undefined {
+    if (contentHash === undefined) return undefined;
+    const trimmed = contentHash.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(trimmed)) {
+      throw new BadRequestException('Certification contentHash must be a 64-character SHA-256 hex digest');
+    }
+    return trimmed;
+  }
+
+  private async indexProjectHex(projectId: number, metadataIpfsHash: string): Promise<void> {
+    try {
+      const hex = Buffer.from(encodeCid(metadataIpfsHash)).toString('hex');
+      await this.redis.set(`project:hex:${hex}`, String(projectId));
+    } catch {
+      // Non-fatal index update
+    }
   }
 
   private getAdminSecret(): string {

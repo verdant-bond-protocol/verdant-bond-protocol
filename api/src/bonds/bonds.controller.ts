@@ -61,6 +61,8 @@ import {
   HolderDistributionBudgetPolicy,
   HolderDistributionBudgetSnapshot,
 } from './holder-distribution-budget.service';
+import { MaturityPreviewService } from './maturity-preview.service';
+import { MaturityPreview } from './maturity-preview';
 
 @ApiTags('bonds')
 @ApiBearerAuth()
@@ -74,6 +76,7 @@ export class BondsController {
     @Optional() private readonly cancellationService?: SubscriptionCancellationService,
     @Optional() private readonly preDistributionAlerts?: PreDistributionReserveAlertService,
     @Optional() private readonly distributionBudget?: HolderDistributionBudgetService,
+    @Optional() private readonly maturityPreviewService?: MaturityPreviewService,
   ) {}
 
   @Post()
@@ -83,8 +86,8 @@ export class BondsController {
   @RequireIntent('create_bond')
   @RiskScored({ operation: 'bond.issue', amountFields: ['faceValue'] })
   @HttpCode(HttpStatus.CREATED)
-  async create(@Body() dto: CreateBondDto): Promise<BondResponse> {
-    return this.bondsService.create(dto);
+  async create(@Body() dto: CreateBondDto, @Req() req?: any): Promise<BondResponse> {
+    return this.bondsService.create(dto, req?.user?.walletAddress);
   }
 
   @Get()
@@ -313,6 +316,31 @@ export class BondsController {
     @Query('amount') amount: number,
   ): Promise<{remaining_supply: number; requested_amount: number; expected_failure: string | null}> {
     return this.bondsService.previewSubscribe(id, amount);
+  }
+
+  /**
+   * Maturity preview (#608): principal payout and accrued (distributed,
+   * unclaimed) coupon credits for a holder, plus redemption blockers.
+   * Read-only. `holder` defaults to the caller; previewing another holder
+   * requires export_bond.
+   */
+  @Get(':id/maturity-preview')
+  @UseGuards(JwtAuthGuard)
+  @Header('Cache-Control', 'no-store')
+  async getMaturityPreview(
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+    @Query('holder') holder?: string,
+    @Query('amount') amount?: string,
+  ): Promise<MaturityPreview> {
+    if (!this.maturityPreviewService) {
+      throw new NotFoundException('MaturityPreviewService is not available');
+    }
+    return this.maturityPreviewService.preview(
+      id,
+      { holder: holder ?? req.user?.walletAddress, amount },
+      req.user,
+    );
   }
 
   @Get(':id/claimable-credits')

@@ -32,6 +32,8 @@ monitor.status(adminActor);                    // last known state, runs nothing
 A check that has not run yet is `unknown`. Violations and errors are kept
 apart on purpose: "the data is wrong" and "we could not look" need different
 responses.
+Malformed balance or supply values are violations, not check errors, so they
+are reported immediately and are not retried as transient failures.
 
 ## Alerts
 
